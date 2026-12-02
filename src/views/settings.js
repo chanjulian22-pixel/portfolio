@@ -58,7 +58,7 @@ function incomesBody(m) {
 }
 
 function openIncome(m, id) {
-  const i = doc.config.incomes.find(x => x.id === id) || { id: '', label: '', from: todayISO(), annualGrossCents: 0, deferralRate: 0, matchRate: 0, otherPreTaxDeductionsCents: 0, actualTakeHomeCents: null };
+  const i = doc.config.incomes.find(x => x.id === id) || { id: '', label: '', from: todayISO(), annualGrossCents: 0, deferralRate: 0, rothDeferralRate: 0, matchRate: 0, otherPreTaxDeductionsCents: 0, actualTakeHomeCents: null };
   openSheet({
     title: i.id ? 'Edit salary' : 'New salary', submitLabel: 'Save',
     body: `
@@ -68,9 +68,10 @@ function openIncome(m, id) {
         <label class="field"><span>Annual gross ($)</span><input name="gross" inputmode="decimal" value="${i.annualGrossCents ? (i.annualGrossCents / 100).toFixed(0) : ''}"></label>
       </div>
       <div class="grid2">
-        <label class="field"><span>401(k) deferral %</span><input name="def" inputmode="decimal" value="${+(i.deferralRate * 100).toFixed(2) || ''}" placeholder="0"></label>
-        <label class="field"><span>Employer match %</span><input name="match" inputmode="decimal" value="${+(i.matchRate * 100).toFixed(2) || ''}" placeholder="0"></label>
+        <label class="field"><span>Pre-tax 401(k) %</span><input name="def" inputmode="decimal" value="${+(i.deferralRate * 100).toFixed(2) || ''}" placeholder="0"></label>
+        <label class="field"><span>Roth 401(k) %</span><input name="roth" inputmode="decimal" value="${+((i.rothDeferralRate || 0) * 100).toFixed(2) || ''}" placeholder="0"></label>
       </div>
+      <label class="field"><span>Employer match %</span><input name="match" inputmode="decimal" value="${+(i.matchRate * 100).toFixed(2) || ''}" placeholder="0"></label>
       <label class="field"><span>Other pre-tax deductions ($ per year)</span><input name="other" inputmode="decimal" value="${i.otherPreTaxDeductionsCents ? (i.otherPreTaxDeductionsCents / 100).toFixed(2) : ''}" placeholder="dental, vision, transit"></label>
       <div class="card" style="background:var(--surface);padding:14px 16px"><div class="between"><span class="small muted">Estimated take-home</span><strong id="inc-est">—</strong></div><div class="small muted mt8" id="inc-detail"></div></div>
       <label class="field"><span>Actual take-home from a pay stub ($ per paycheck)</span><input name="actual" inputmode="decimal" value="${dollars(i.actualTakeHomeCents)}" placeholder="optional — overrides the estimate"></label>
@@ -81,11 +82,12 @@ function openIncome(m, id) {
       const est = () => {
         const gross = parseCents(f.gross.value);
         if (!Number.isFinite(gross) || gross <= 0) { $('#inc-est', root).textContent = '—'; $('#inc-detail', root).textContent = ''; return; }
-        const r = computePay({ annualGrossCents: gross, deferralRate: (Number(f.def.value) || 0) / 100, otherPreTaxDeductionsCents: parseCents(f.other.value) || 0, year: yearOf(f.from.value || todayISO()), payPeriodsPerYear: m.periods });
+        const r = computePay({ annualGrossCents: gross, deferralRate: (Number(f.def.value) || 0) / 100, rothDeferralRate: (Number(f.roth.value) || 0) / 100, otherPreTaxDeductionsCents: parseCents(f.other.value) || 0, year: yearOf(f.from.value || todayISO()), payPeriodsPerYear: m.periods });
+        const k401 = r.perPaycheck.deferral + r.perPaycheck.rothDeferral;
         $('#inc-est', root).textContent = money(r.perPaycheck.takeHome, { mask: false }) + ' / paycheck';
-        $('#inc-detail', root).textContent = `${money(r.annual.takeHome, { whole: true, mask: false })} a year · marginal rate ${pct(r.marginal.total)}${r.estimatedTables ? ` · using ${r.year} tables` : ''}`;
+        $('#inc-detail', root).textContent = `${money(r.annual.takeHome, { whole: true, mask: false })} a year${k401 ? ` · ${money(k401, { mask: false })} to the 401(k) per paycheck` : ''} · marginal rate ${pct(r.marginal.total)}${r.estimatedTables ? ` · using ${r.year} tables` : ''}`;
       };
-      for (const n of ['gross', 'def', 'other', 'from']) f[n].addEventListener('input', est);
+      for (const n of ['gross', 'def', 'roth', 'other', 'from']) f[n].addEventListener('input', est);
       est();
       $('#i-del', root)?.addEventListener('click', () => {
         if (!confirm('Delete this salary?')) return;
@@ -99,13 +101,14 @@ function openIncome(m, id) {
       const gross = parseCents(f.gross.value);
       if (!Number.isFinite(gross) || gross <= 0) return err('Enter your annual gross salary.');
       if (!/^\d{4}-\d{2}-\d{2}$/.test(f.from.value)) return err('Pick a start date.');
-      const def = Number(f.def.value || 0), match = Number(f.match.value || 0);
-      if (!(def >= 0 && def <= 100) || !(match >= 0 && match <= 100)) return err('Percentages should be between 0 and 100.');
+      const def = Number(f.def.value || 0), roth = Number(f.roth.value || 0), match = Number(f.match.value || 0);
+      if (!(def >= 0 && def <= 100) || !(roth >= 0 && roth <= 100) || !(match >= 0 && match <= 100)) return err('Percentages should be between 0 and 100.');
+      if (def + roth > 100) return err('Pre-tax and Roth 401(k) together can’t be more than 100%.');
       const actual = f.actual.value.trim() ? parseCents(f.actual.value) : null;
       if (actual != null && !(actual > 0)) return err('Take-home should be a dollar amount.');
       const rec = {
         ...i, id: i.id || newId('i'), label: f.label.value.trim(), from: f.from.value, annualGrossCents: gross,
-        deferralRate: def / 100, matchRate: match / 100, otherPreTaxDeductionsCents: parseCents(f.other.value) || 0, actualTakeHomeCents: actual,
+        deferralRate: def / 100, rothDeferralRate: roth / 100, matchRate: match / 100, otherPreTaxDeductionsCents: parseCents(f.other.value) || 0, actualTakeHomeCents: actual,
       };
       if (doc.config.incomes.some(x => x.id !== rec.id && x.from === rec.from)) return err('Another salary already starts on that date.');
       doc.config.incomes = doc.config.incomes.filter(x => x.id !== rec.id).concat(rec);
@@ -115,7 +118,7 @@ function openIncome(m, id) {
 }
 
 // ---------------------------------------------------------------- buckets
-const KIND_LABEL = { investment: 'Investment', capped: 'Savings target', limited: 'Annual limit', revolving: 'Revolving fund', expense: 'Expense', pretax: 'Pre-tax (payroll)' };
+const KIND_LABEL = { investment: 'Investment', capped: 'Savings target', limited: 'Annual limit', revolving: 'Revolving fund', expense: 'Expense', pretax: '401(k) (payroll)' };
 
 function openBuckets(m) {
   openSheet({ title: 'Buckets & targets', body: bucketsBody(), live: bucketsBody });

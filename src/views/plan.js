@@ -5,6 +5,7 @@ import { daysBetween, yearOf, addDays } from '../domain/dates.js';
 import { taxYear } from '../domain/taxdata.js';
 import { parseCents } from '../domain/money.js';
 import { openLines } from '../domain/paychecks.js';
+import { totalDeferralRate } from '../domain/allocation.js';
 import { bucketColor, notice, statusPill } from './common.js';
 import { liveAccountFor, openBuySheet, removeContribution, addSent } from './invest.js';
 import { model } from '../model.js';
@@ -107,15 +108,20 @@ export function planView(m) {
     </div>`;
   }
 
-  // pre-tax
+  // 401(k): pre-tax and Roth deferrals plus the match, all paid by payroll
   if (pay.deferralCents > 0) {
     const k = m.buckets.find(b => b.kind === 'pretax');
     const limit = taxYear(yearOf(sel.date)).limits.k401;
     const ytd = m.ytd[k?.id] || 0;
+    // The projection stops deferrals at the annual limit; the Roth part is the one cut first.
+    const total = plan.deferralCents ?? pay.deferralCents;
+    const preTax = Math.min(pay.preTaxDeferralCents, total);
+    const roth = total - preTax;
     html += `<div class="card">
-      <div class="card-h"><h2>401(k) · before tax</h2><span class="small muted">not part of take-home</span></div>
+      <div class="card-h"><h2>401(k)${pay.rothDeferralCents > 0 ? '' : ' · before tax'}</h2><span class="small muted">not part of take-home</span></div>
       <div class="legend" style="margin-top:0">
-        <div class="legend-row"><span class="sw" style="background:${bucketColor(k)}"></span><span class="lbl">Your deferral<small>${pct(pay.income.deferralRate, 0)} of gross</small></span><span class="val">${money(plan.deferralCents ?? pay.deferralCents)}</span></div>
+        ${pay.preTaxDeferralCents > 0 ? `<div class="legend-row"><span class="sw" style="background:${bucketColor(k)}"></span><span class="lbl">${pay.rothDeferralCents > 0 ? 'Before tax' : 'Your deferral'}<small>${pct(pay.income.deferralRate, 0)} of gross · lowers your taxes now</small></span><span class="val">${money(preTax)}</span></div>` : ''}
+        ${pay.rothDeferralCents > 0 ? `<div class="legend-row"><span class="sw" style="background:var(--s5)"></span><span class="lbl">Roth<small>${pct(pay.income.rothDeferralRate, 0)} of gross · after tax, tax-free later</small></span><span class="val">${money(roth)}</span></div>` : ''}
         <div class="legend-row"><span class="sw" style="background:${bucketColor(k)};opacity:.5"></span><span class="lbl">Employer match<small>${pct(pay.income.matchRate, 0)} of gross, per paycheck</small></span><span class="val">${money(plan.matchCents ?? pay.matchCents)}</span></div>
       </div>
       <div class="mt12">${meter(ytd / limit, { color: bucketColor(k), thin: true })}</div>
@@ -141,7 +147,8 @@ function taxCard(pay) {
   const pp = c.perPaycheck;
   const parts = [
     { key: 'take', label: 'Take-home', cents: pp.takeHome, color: 'var(--s1)' },
-    { key: '401k', label: '401(k)', cents: pp.deferral, color: 'var(--s8)' },
+    { key: '401k', label: pp.rothDeferral > 0 ? 'Pre-tax 401(k)' : '401(k)', cents: pp.deferral, color: 'var(--s8)' },
+    { key: 'roth401k', label: 'Roth 401(k) · after tax', cents: pp.rothDeferral, color: 'var(--s5)' },
     { key: 'other', label: 'Other pre-tax (benefits)', cents: pp.otherPreTax, color: 'var(--base)' },
     { key: 'fica', label: 'Social Security & Medicare', cents: pp.fica, color: 'var(--t1)' },
     { key: 'fed', label: 'Federal income tax', cents: pp.federal, color: 'var(--t2)' },
@@ -160,7 +167,7 @@ function taxCard(pay) {
       <div class="tile" style="box-shadow:none;background:var(--surface-2)"><div class="tile-label">Marginal rate</div><div class="tile-value">${pct(mr.total)}</div><div class="tile-note">${pct(mr.federal, 0)} fed · ${pct(mr.state, 1)} NY · ${pct(mr.city, 2)} NYC</div></div>
       <div class="tile" style="box-shadow:none;background:var(--surface-2)"><div class="tile-label">Effective rate</div><div class="tile-value">${pct((pp.fica + pp.federal + pp.state + pp.city) / pp.gross)}</div><div class="tile-note">all taxes ÷ gross</div></div>
     </div>
-    ${pay.income.deferralRate > 0 ? `<p class="note mt12" style="margin-bottom:0">Each extra $100 into the 401(k) costs about <strong class="ink2">$${keep}</strong> of take-home${c.headroom.usableCents > 0 ? ` for the next ${money(c.headroom.usableCents, { whole: true })} a year; after that, about $${keepAfter}` : ''}.</p>` : ''}
+    ${totalDeferralRate(pay.income) > 0 ? `<p class="note mt12" style="margin-bottom:0">Each extra $100 into the ${pp.rothDeferral > 0 ? 'pre-tax ' : ''}401(k) costs about <strong class="ink2">$${keep}</strong> of take-home${c.headroom.usableCents > 0 ? ` for the next ${money(c.headroom.usableCents, { whole: true })} a year; after that, about $${keepAfter}` : ''}.${pp.rothDeferral > 0 ? ' Into the Roth 401(k), the full $100: no tax break now, tax-free later.' : ''}</p>` : ''}
     ${stubDiff ? `<p class="note mt8" style="margin-bottom:0">Your pay stub is ${money(Math.abs(stubDiff))} ${stubDiff < 0 ? 'lower' : 'higher'} than this estimate — usually benefits deductions. The plan uses your stub.</p>` : ''}
     <p class="note mt8" style="margin-bottom:0">Estimate for a single filer in NYC${c.estimatedTables ? ` using ${c.year} tables (newer ones aren’t published yet)` : ''}. Ignores credits and other income — your pay stub is the authority.</p>
   </div>`;

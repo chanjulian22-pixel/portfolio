@@ -3,7 +3,7 @@ import { doc, docVersion } from './store.js';
 import { prices, accountValue, latestQuoteTime } from './prices.js';
 import { bucketBalances, netWorth, ytdAll, runwayMonths, loanBalance } from './domain/balances.js';
 import { project } from './domain/projection.js';
-import { payFor, phaseOn, allocatePaycheck, validatePhases, isAsset, bucketCap, plannedFor, AllocationError } from './domain/allocation.js';
+import { payFor, phaseOn, allocatePaycheck, validatePhases, isAsset, bucketCap, plannedFor, totalDeferralRate, AllocationError } from './domain/allocation.js';
 import { monthlyBudget, monthSummary } from './domain/spending.js';
 import { nextPayday, paydaysBetween, paydaysInMonth, addDays, addMonths, monthKey, yearOf, parts, daysBetween } from './domain/dates.js';
 import { taxYear } from './domain/taxdata.js';
@@ -205,7 +205,7 @@ export function buildModel(today) {
       if (b.kind === 'capped' && Number.isInteger(b.targetCents)) {
         const hit = ms.find(x => x.bucketId === b.id && x.type === 'target');
         out.push({ bucket: b, kind: 'target', current: bal, target: b.targetCents, eta: bal >= b.targetCents ? 'done' : hit?.date || null });
-      } else if (b.kind === 'limited' || (b.kind === 'pretax' && (ytd[b.id] > 0 || (currentIncome?.deferralRate || 0) > 0))) {
+      } else if (b.kind === 'limited' || (b.kind === 'pretax' && (ytd[b.id] > 0 || totalDeferralRate(currentIncome) > 0))) {
         const cap = bucketCap(b.kind === 'pretax' ? { ...b, kind: 'limited' } : b, yearOf(today));
         if (!cap) continue;
         const hit = ms.find(x => x.bucketId === b.id && x.type === 'limit' && x.year === yearOf(today));

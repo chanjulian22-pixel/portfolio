@@ -20,21 +20,28 @@ export function incomeOn(date, incomes) {
   return hit;
 }
 
-/** Take-home and pre-tax amounts for the paycheck on `date`. */
+/**
+ * Take-home and 401(k) amounts for the paycheck on `date`. `deferralCents` is everything you put into
+ * the 401(k) — pre-tax and Roth together — since both land in the same account and count toward the
+ * same limit; `preTaxDeferralCents` / `rothDeferralCents` split it by tax treatment.
+ */
 export function payFor(date, incomes, payPeriodsPerYear = 24) {
   const income = incomeOn(date, incomes);
   if (!income || !(income.annualGrossCents > 0)) return null;
   const pay = computePay({
     annualGrossCents: income.annualGrossCents,
     deferralRate: income.deferralRate || 0,
+    rothDeferralRate: income.rothDeferralRate || 0,
     otherPreTaxDeductionsCents: income.otherPreTaxDeductionsCents || 0,
     year: yearOf(date),
     payPeriodsPerYear,
   });
   const fromStub = Number.isInteger(income.actualTakeHomeCents) && income.actualTakeHomeCents > 0;
   const grossPP = pay.perPaycheck.gross;
-  const deferralCents = pay.perPaycheck.deferral;
-  // Employer match is per pay period: min(what you deferred, matchRate × this period's gross).
+  const preTaxDeferralCents = pay.perPaycheck.deferral;
+  const rothDeferralCents = pay.perPaycheck.rothDeferral;
+  const deferralCents = preTaxDeferralCents + rothDeferralCents;
+  // Employer match is per pay period: min(what you deferred, pre-tax and Roth, matchRate × this period's gross).
   const matchCents = Math.min(deferralCents, applyRate(grossPP, income.matchRate || 0));
   return {
     income,
@@ -43,9 +50,14 @@ export function payFor(date, incomes, payPeriodsPerYear = 24) {
     estimatedTakeHomeCents: pay.perPaycheck.takeHome,
     source: fromStub ? 'stub' : 'estimate',
     deferralCents,
+    preTaxDeferralCents,
+    rothDeferralCents,
     matchCents,
   };
 }
+
+/** Total 401(k) election on an income, pre-tax + Roth (e.g. 0.15). */
+export const totalDeferralRate = income => (income?.deferralRate || 0) + (income?.rothDeferralRate || 0);
 
 /** The phase covering `date`. Past the last phase, the last one keeps applying (flagged as extended). */
 export function phaseOn(date, phases) {
