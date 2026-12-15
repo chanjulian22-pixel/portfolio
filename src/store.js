@@ -1,6 +1,7 @@
 // Persistence. Everything lives in this browser's localStorage on your phone — nothing is sent anywhere
 // except ticker symbols to Finnhub for prices. Export a backup from Settings now and then.
 import { parseCents } from './domain/money.js';
+import { cleanEarnings, cleanDeductions, cleanStub } from './domain/paystub.js';
 import { DEMO, demoDoc } from './demo.js';
 
 const KEY = 'ledger.v2';
@@ -78,7 +79,7 @@ export function sanitizeDoc(d) {
   const base = defaultConfig();
   const config = {
     profile: { ...base.profile, ...(c.profile || {}) },
-    incomes: Array.isArray(c.incomes) ? c.incomes.filter(i => i && isoOk(i.from) && isInt(i.annualGrossCents)) : [],
+    incomes: Array.isArray(c.incomes) ? c.incomes.filter(i => i && isoOk(i.from) && isInt(i.annualGrossCents)).map(cleanIncome) : [],
     buckets: Array.isArray(c.buckets) && c.buckets.length ? c.buckets.filter(b => b && str(b.id, 40) && str(b.label, 60)) : base.buckets,
     phases: Array.isArray(c.phases) ? c.phases.filter(ph => ph && isoOk(ph.startDate) && isoOk(ph.endDate)) : [],
     sweeps: Array.isArray(c.sweeps) ? c.sweeps.filter(s => s && s.watch && s.to) : [],
@@ -165,11 +166,56 @@ export function exportJSON() {
   return JSON.stringify({ ...doc, exported: new Date().toISOString() }, null, 2);
 }
 
+/** An income with its optional pay-stub lists checked (bad rows dropped, empty lists left out). */
+function cleanIncome(i) {
+  const { earnings, deductions, stub, ...rest } = i;
+  const e = cleanEarnings(earnings), d = cleanDeductions(deductions), st = cleanStub(stub);
+  return { ...rest, ...(e.length ? { earnings: e } : {}), ...(d.length ? { deductions: d } : {}), ...(st ? { stub: st } : {}) };
+}
+
+/**
+ * Salary updates in an additions file: each one is matched to a salary on this phone by id, then by
+ * start date. A match keeps its id, name and start date and takes the other fields the file has
+ * (a pay stub, deductions, take-home), keeping any it leaves out; a salary with no match is added.
+ */
+function mergeIncomes(list) {
+  let incomesUpdated = 0, incomesAdded = 0;
+  for (const raw of Array.isArray(list) ? list : []) {
+    if (!raw || !isoOk(raw.from) || !isInt(raw.annualGrossCents)) continue;
+    const inc = cleanIncome(raw);
+    const mine = doc.config.incomes.find(x => inc.id && x.id === inc.id) || doc.config.incomes.find(x => x.from === inc.from);
+    if (mine) {
+      const { id, label, from, ...fields } = inc;
+      Object.assign(mine, fields);
+      incomesUpdated++;
+    } else {
+      doc.config.incomes.push({ ...inc, id: inc.id || newId('i') });
+      incomesAdded++;
+    }
+  }
+  return { incomesUpdated, incomesAdded };
+}
+
+/** To-dos in an additions file are added unless already there; `doneTodos` ids are ticked off. */
+function mergeTodos(todos, done) {
+  let todosAdded = 0;
+  doc.config.todos = doc.config.todos || [];
+  for (const t of Array.isArray(todos) ? todos : []) {
+    if (!t || !str(t.id, 40) || !str(t.text, 300) || doc.config.todos.some(x => x.id === t.id)) continue;
+    doc.config.todos.push({ id: str(t.id, 40), text: str(t.text, 300) });
+    todosAdded++;
+  }
+  doc.dismissed = doc.dismissed || [];
+  for (const id of Array.isArray(done) ? done : []) if (typeof id === 'string' && !doc.dismissed.includes(id)) doc.dismissed.push(id);
+  return { todosAdded };
+}
+
 /**
  * Add the transactions in an "additions" file (e.g. a work expense report) to what's on this phone.
  * Nothing is replaced. Cards are matched by catalog id and added if missing. A transaction already
  * here (same id, or same date and amount) isn't added twice; a same-day, same-amount purchase you
- * logged yourself is marked as the work expense instead.
+ * logged yourself is marked as the work expense instead. It can also carry salary updates (see
+ * mergeIncomes) and to-dos.
  */
 export function mergeAdditions(parsed) {
   if (!parsed || parsed.app !== 'ledger' || parsed.kind !== 'additions') throw new Error('Not a Ledger additions file.');
@@ -222,8 +268,10 @@ export function mergeAdditions(parsed) {
     ids.add(t.id);
     added++;
   }
+  const inc = mergeIncomes(parsed.incomes);
+  const td = mergeTodos(parsed.todos, parsed.doneTodos);
   save();
-  return { kind: 'additions', added, matched, already, updated, cardsAdded };
+  return { kind: 'additions', added, matched, already, updated, cardsAdded, ...inc, ...td };
 }
 
 /**
