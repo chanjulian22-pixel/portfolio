@@ -3,6 +3,7 @@ import { prices, setKey, testKey } from '../prices.js';
 import { money, pct, fmtDate, esc, ICON, openSheet, toast, todayISO, $, $$ } from '../ui.js';
 import { computePay } from '../domain/tax.js';
 import { payFor, validatePhases, isAllocatable, isAsset } from '../domain/allocation.js';
+import { incomeExtras, stubTotals, cleanStub } from '../domain/paystub.js';
 import { addDays, addMonths, yearOf } from '../domain/dates.js';
 import { parseCents } from '../domain/money.js';
 import { loanBalance } from '../domain/balances.js';
@@ -57,8 +58,51 @@ function incomesBody(m) {
     <p class="note mt12">Each entry applies from its date until the next one. Take-home is estimated from 2026 NY/NYC tax tables until you enter the real number from a pay stub.</p>`;
 }
 
+// Per-paycheck extras (estimate inputs) and pay stub lines, edited as rows in the income sheet.
+const EXTRA_TYPES = [['pretax', 'Before tax'], ['aftertax', 'After tax'], ['earning', 'Extra pay']];
+const STUB_KINDS = [
+  ['earnings', 'Earnings'], ['tax', 'Tax'], ['pretax', 'Pre-tax deduction'], ['pretax:pretax', 'Pre-tax 401(k)'],
+  ['aftertax', 'After-tax deduction'], ['aftertax:roth', 'Roth 401(k)'], ['employer', 'Employer-paid'], ['employer:match', '401(k) match'],
+];
+const amt = c => (Number.isInteger(c) ? (c / 100).toFixed(2) : '');
+const lineRow = (list, kinds, x = {}) => `<div class="ln-row" data-list="${list}">
+  <input data-f="label" maxlength="60" value="${esc(x.label || '')}" placeholder="${list === 'stub' ? 'Line on your stub' : 'e.g. Medical'}" aria-label="Description">
+  <button type="button" class="ln-del" data-del-line aria-label="Remove line">×</button>
+  <select data-f="kind" aria-label="Type">${kinds.map(([v, l]) => `<option value="${v}"${v === x.kind ? ' selected' : ''}>${l}</option>`).join('')}</select>
+  <input data-f="amt" inputmode="decimal" value="${x.cents ? amt(x.cents) : ''}" placeholder="${list === 'extra' ? 'not known yet' : '0.00'}" aria-label="Amount per paycheck">
+</div>`;
+const extraRow = x => lineRow('extra', EXTRA_TYPES, x);
+const stubRow = x => lineRow('stub', STUB_KINDS, x);
+
+/** Rows of one list as entered: blank rows dropped, a labelled row with no amount kept as $0 (a placeholder). */
+function readRows(root, list) {
+  const out = [];
+  for (const r of root.querySelectorAll(`.ln-row[data-list="${list}"]`)) {
+    const label = r.querySelector('[data-f="label"]').value.trim();
+    const raw = r.querySelector('[data-f="amt"]').value.trim();
+    const kind = r.querySelector('[data-f="kind"]').value;
+    if (!label && !raw) continue;
+    const cents = raw ? parseCents(raw) : 0;
+    out.push({ label, cents, kind, ok: !!label && Number.isFinite(cents) && cents >= 0 });
+  }
+  return out;
+}
+const toExtras = rows => ({
+  earnings: rows.filter(r => r.kind === 'earning').map(r => ({ label: r.label, cents: r.cents })),
+  deductions: rows.filter(r => r.kind !== 'earning').map(r => ({ label: r.label, cents: r.cents, pretax: r.kind === 'pretax' })),
+});
+const toStubLines = rows => rows.map(r => {
+  const [group, k401] = r.kind.split(':');
+  return { label: r.label, cents: r.cents, group, ...(k401 ? { k401 } : {}) };
+});
+
 function openIncome(m, id) {
   const i = doc.config.incomes.find(x => x.id === id) || { id: '', label: '', from: todayISO(), annualGrossCents: 0, deferralRate: 0, rothDeferralRate: 0, matchRate: 0, otherPreTaxDeductionsCents: 0, actualTakeHomeCents: null };
+  const extras = [
+    ...(i.earnings || []).map(e => ({ ...e, kind: 'earning' })),
+    ...(i.deductions || []).map(d => ({ ...d, kind: d.pretax ? 'pretax' : 'aftertax' })),
+  ];
+  const stubLines = (i.stub?.lines || []).map(l => ({ ...l, kind: l.k401 ? `${l.group}:${l.k401}` : l.group }));
   openSheet({
     title: i.id ? 'Edit salary' : 'New salary', submitLabel: 'Save',
     body: `
@@ -72,9 +116,23 @@ function openIncome(m, id) {
         <label class="field"><span>Roth 401(k) %</span><input name="roth" inputmode="decimal" value="${+((i.rothDeferralRate || 0) * 100).toFixed(2) || ''}" placeholder="0"></label>
       </div>
       <label class="field"><span>Employer match %</span><input name="match" inputmode="decimal" value="${+(i.matchRate * 100).toFixed(2) || ''}" placeholder="0"></label>
-      <label class="field"><span>Other pre-tax deductions ($ per year)</span><input name="other" inputmode="decimal" value="${i.otherPreTaxDeductionsCents ? (i.otherPreTaxDeductionsCents / 100).toFixed(2) : ''}" placeholder="dental, vision, transit"></label>
+      ${i.otherPreTaxDeductionsCents ? `<label class="field"><span>Other pre-tax deductions ($ per year)</span><input name="other" inputmode="decimal" value="${(i.otherPreTaxDeductionsCents / 100).toFixed(2)}"><div class="hint">Older single total. You can list each deduction below instead and clear this.</div></label>` : '<input type="hidden" name="other" value="">'}
+      <div class="card" style="padding:14px 16px">
+        <div class="eyebrow">Each paycheck: extra pay and deductions</div>
+        <p class="small muted" style="margin:4px 0 4px">Health, dental and vision premiums, FSA/HSA and transit usually come out <strong>before tax</strong>; disability insurance after. Leave an amount blank to hold its place until you know it.</p>
+        <div id="extra-rows">${extras.map(extraRow).join('')}</div>
+        <button type="button" class="btn small mt8" data-add-line="extra">${ICON.plus}Add line</button>
+      </div>
       <div class="card" style="background:var(--surface);padding:14px 16px"><div class="between"><span class="small muted">Estimated take-home</span><strong id="inc-est">—</strong></div><div class="small muted mt8" id="inc-detail"></div></div>
-      <label class="field"><span>Actual take-home from a pay stub ($ per paycheck)</span><input name="actual" inputmode="decimal" value="${dollars(i.actualTakeHomeCents)}" placeholder="optional — overrides the estimate"></label>
+      <details class="card stub" style="padding:14px 16px">
+        <summary><span><span class="eyebrow">Pay stub</span><span class="small muted" style="display:block" id="stub-sum">${stubLines.length ? '' : 'Copy each line from a real stub: the plan then uses it exactly.'}</span></span><span class="chev">${ICON.chevR}</span></summary>
+        <label class="field"><span>Check date</span><input name="stubdate" type="date" value="${esc(i.stub?.date || '')}"></label>
+        <p class="small muted" style="margin:0 0 4px">One row per line, amounts for this paycheck. Pick “Pre-tax 401(k)”, “Roth 401(k)” and “401(k) match” for those lines so your 401(k) uses them.</p>
+        <div id="stub-rows">${stubLines.map(stubRow).join('')}</div>
+        <button type="button" class="btn small mt8" data-add-line="stub">${ICON.plus}Add line</button>
+        ${stubLines.length ? `<button type="button" class="btn small danger mt8" id="stub-clear">${ICON.trash}Remove stub</button>` : ''}
+      </details>
+      <label class="field" id="actual-field"><span>Actual take-home from a pay stub ($ per paycheck)</span><input name="actual" inputmode="decimal" value="${dollars(i.actualTakeHomeCents)}" placeholder="optional — overrides the estimate"></label>
       <p class="err" id="i-err"></p>
       ${i.id ? `<button type="button" class="btn danger block" id="i-del">${ICON.trash}Delete</button>` : ''}`,
     onMount: (root, sheet) => {
@@ -82,13 +140,50 @@ function openIncome(m, id) {
       const est = () => {
         const gross = parseCents(f.gross.value);
         if (!Number.isFinite(gross) || gross <= 0) { $('#inc-est', root).textContent = '—'; $('#inc-detail', root).textContent = ''; return; }
-        const r = computePay({ annualGrossCents: gross, deferralRate: (Number(f.def.value) || 0) / 100, rothDeferralRate: (Number(f.roth.value) || 0) / 100, otherPreTaxDeductionsCents: parseCents(f.other.value) || 0, year: yearOf(f.from.value || todayISO()), payPeriodsPerYear: m.periods });
+        const x = incomeExtras(toExtras(readRows(root, 'extra').filter(r => r.ok)), m.periods);
+        const r = computePay({
+          annualGrossCents: gross, otherEarningsCents: x.otherEarningsCents,
+          deferralRate: (Number(f.def.value) || 0) / 100, rothDeferralRate: (Number(f.roth.value) || 0) / 100,
+          otherPreTaxDeductionsCents: x.preTaxCents + (parseCents(f.other.value) || 0), afterTaxDeductionsCents: x.afterTaxCents,
+          year: yearOf(f.from.value || todayISO()), payPeriodsPerYear: m.periods,
+        });
         const k401 = r.perPaycheck.deferral + r.perPaycheck.rothDeferral;
         $('#inc-est', root).textContent = money(r.perPaycheck.takeHome, { mask: false }) + ' / paycheck';
-        $('#inc-detail', root).textContent = `${money(r.annual.takeHome, { whole: true, mask: false })} a year${k401 ? ` · ${money(k401, { mask: false })} to the 401(k) per paycheck` : ''} · marginal rate ${pct(r.marginal.total)}${r.estimatedTables ? ` · using ${r.year} tables` : ''}`;
+        $('#inc-detail', root).textContent = `${money(r.annual.takeHome, { whole: true, mask: false })} a year${k401 ? ` · ${money(k401, { mask: false })} to the 401(k) per paycheck` : ''} · marginal rate ${pct(r.marginal.total)}${r.estimatedTables ? ` · using ${r.year} tables` : ''}${x.placeholders.length ? ` · not counted yet: ${x.placeholders.join(', ')}` : ''}`;
+      };
+      const stubSum = () => {
+        const rows = readRows(root, 'stub').filter(r => r.ok);
+        const t = stubTotals({ date: f.stubdate.value || '2000-01-01', lines: toStubLines(rows) });
+        $('#stub-sum', root).textContent = t ? `${f.stubdate.value ? `${fmtDate(f.stubdate.value, { year: true })} · ` : ''}${rows.length} lines · gross ${money(t.gross, { mask: false })} · net ${money(t.net, { mask: false })}` : 'Copy each line from a real stub: the plan then uses it exactly.';
+        $('#actual-field', root).hidden = !!t;
       };
       for (const n of ['gross', 'def', 'roth', 'other', 'from']) f[n].addEventListener('input', est);
+      root.addEventListener('input', e => {
+        const row = e.target.closest('.ln-row');
+        if (row?.dataset.list === 'extra') est();
+        if (row?.dataset.list === 'stub' || e.target.name === 'stubdate') stubSum();
+      });
+      root.addEventListener('change', e => { if (e.target.closest('.ln-row')) { est(); stubSum(); } });
+      root.addEventListener('click', e => {
+        const add = e.target.closest('[data-add-line]');
+        if (add) {
+          const list = add.dataset.addLine;
+          const box = $(list === 'stub' ? '#stub-rows' : '#extra-rows', root);
+          box.insertAdjacentHTML('beforeend', list === 'stub' ? stubRow({ kind: 'tax' }) : extraRow({ kind: 'pretax' }));
+          box.lastElementChild.querySelector('[data-f="label"]').focus();
+          return;
+        }
+        const del = e.target.closest('[data-del-line]');
+        if (del) { del.closest('.ln-row').remove(); est(); stubSum(); }
+      });
+      $('#stub-clear', root)?.addEventListener('click', () => {
+        if (!confirm('Remove this pay stub? The plan goes back to the estimate (or the take-home you typed).')) return;
+        $('#stub-rows', root).innerHTML = '';
+        f.stubdate.value = '';
+        stubSum();
+      });
       est();
+      stubSum();
       $('#i-del', root)?.addEventListener('click', () => {
         if (!confirm('Delete this salary?')) return;
         doc.config.incomes = doc.config.incomes.filter(x => x.id !== i.id);
@@ -104,11 +199,28 @@ function openIncome(m, id) {
       const def = Number(f.def.value || 0), roth = Number(f.roth.value || 0), match = Number(f.match.value || 0);
       if (!(def >= 0 && def <= 100) || !(roth >= 0 && roth <= 100) || !(match >= 0 && match <= 100)) return err('Percentages should be between 0 and 100.');
       if (def + roth > 100) return err('Pre-tax and Roth 401(k) together can’t be more than 100%.');
-      const actual = f.actual.value.trim() ? parseCents(f.actual.value) : null;
+      const extraRows = readRows(form, 'extra');
+      const badExtra = extraRows.find(r => !r.ok);
+      if (badExtra) return err(badExtra.label ? `Check the amount for “${badExtra.label}”.` : 'Give each extra pay or deduction line a name.');
+      const stubRows = readRows(form, 'stub');
+      const badStub = stubRows.find(r => !r.ok);
+      if (badStub) return err(badStub.label ? `Check the amount for stub line “${badStub.label}”.` : 'Give each pay stub line a name.');
+      let stub = null;
+      if (stubRows.length) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(f.stubdate.value)) return err('Add the pay stub’s check date.');
+        stub = cleanStub({ date: f.stubdate.value, lines: toStubLines(stubRows) });
+        if (!stub) return err('A pay stub needs at least one earnings line.');
+        const t = stubTotals(stub);
+        if (!(t.net > 0)) return err(`The stub’s lines leave ${money(t.net, { mask: false })} of net pay. Check the amounts and types.`);
+      }
+      const actual = stub ? stubTotals(stub).net : f.actual.value.trim() ? parseCents(f.actual.value) : null;
       if (actual != null && !(actual > 0)) return err('Take-home should be a dollar amount.');
+      const { earnings, deductions } = toExtras(extraRows);
+      const { earnings: _e, deductions: _d, stub: _s, ...base } = i;
       const rec = {
-        ...i, id: i.id || newId('i'), label: f.label.value.trim(), from: f.from.value, annualGrossCents: gross,
+        ...base, id: i.id || newId('i'), label: f.label.value.trim(), from: f.from.value, annualGrossCents: gross,
         deferralRate: def / 100, rothDeferralRate: roth / 100, matchRate: match / 100, otherPreTaxDeductionsCents: parseCents(f.other.value) || 0, actualTakeHomeCents: actual,
+        ...(earnings.length ? { earnings } : {}), ...(deductions.length ? { deductions } : {}), ...(stub ? { stub } : {}),
       };
       if (doc.config.incomes.some(x => x.id !== rec.id && x.from === rec.from)) return err('Another salary already starts on that date.');
       doc.config.incomes = doc.config.incomes.filter(x => x.id !== rec.id).concat(rec);
@@ -457,9 +569,17 @@ export async function importFile(file) {
     const peek = JSON.parse(text);
     if (peek.kind === 'additions') {
       const n = Array.isArray(peek.transactions) ? peek.transactions.length : 0;
-      if (!confirm(`Add ${n} transaction${n === 1 ? '' : 's'} from ${peek.label || 'this file'}? Nothing already on this phone is replaced, and anything you’ve already logged isn’t added twice.`)) return;
+      const s = Array.isArray(peek.incomes) ? peek.incomes.length : 0;
+      const what = [n ? `${n} transaction${n === 1 ? '' : 's'}` : '', s ? `${s} salary update${s === 1 ? '' : 's'}` : ''].filter(Boolean).join(' and ') || 'nothing new';
+      if (!confirm(`Add ${what} from ${peek.label || 'this file'}?${n ? ' Nothing already on this phone is replaced, and anything you’ve already logged isn’t added twice.' : ''}${s ? ' A salary with the same start date is updated with the file’s pay stub and deductions.' : ''}`)) return;
       const r = importJSON(text);
-      toast(`Added ${r.added}${r.matched ? `, matched ${r.matched} you’d logged` : ''}${r.updated ? `, updated ${r.updated}` : ''}${r.already ? `, ${r.already} already here` : ''}${r.cardsAdded ? ` · added ${r.cardsAdded} card${r.cardsAdded === 1 ? '' : 's'}` : ''}`);
+      const parts = [];
+      if (n) parts.push(`Added ${r.added}${r.matched ? `, matched ${r.matched} you’d logged` : ''}${r.updated ? `, updated ${r.updated}` : ''}${r.already ? `, ${r.already} already here` : ''}`);
+      if (r.cardsAdded) parts.push(`added ${r.cardsAdded} card${r.cardsAdded === 1 ? '' : 's'}`);
+      const salaries = k => `${k} salar${k === 1 ? 'y' : 'ies'}`;
+      if (r.incomesUpdated || r.incomesAdded) parts.push([r.incomesUpdated ? `updated ${salaries(r.incomesUpdated)}` : '', r.incomesAdded ? `added ${salaries(r.incomesAdded)}` : ''].filter(Boolean).join(', '));
+      if (r.todosAdded) parts.push(`${r.todosAdded} new to-do${r.todosAdded === 1 ? '' : 's'}`);
+      toast(parts.join(' · ') || 'Nothing new in that file');
       window.dispatchEvent(new Event('ledger:render'));
       return;
     }

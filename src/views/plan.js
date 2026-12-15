@@ -142,34 +142,108 @@ export function planView(m) {
   return { title: 'Plan', html, after };
 }
 
+// "Where gross pay goes": the pay stub's own lines when you've entered one, otherwise the estimate.
 function taxCard(pay) {
+  return pay.stub && pay.stub.net > 0 ? stubCard(pay) : estimateCard(pay);
+}
+
+/** Share of gross, with two decimals for the small lines (Medicare reads 1.45%, not 1.5%). */
+const pctOf = (cents, gross) => pct(cents / gross, cents > 0 && cents / gross < 0.02 ? 2 : 1);
+
+const legendRow = (p, gross) => `<div class="legend-row${p.total ? ' total' : ''}${p.placeholder ? ' placeholder' : ''}">
+  <span class="sw" style="background:${p.color || 'transparent'}"></span>
+  <span class="lbl">${esc(p.label)}${p.sub ? `<small>${esc(p.sub)}</small>` : ''}</span>
+  <span class="val">${p.placeholder ? '—' : money(p.cents)}<small>${p.placeholder ? 'not entered yet' : p.noPct ? '' : pctOf(p.cents, gross)}</small></span>
+</div>`;
+
+function rateTiles(pay, taxCents, grossCents) {
+  const mr = pay.pay.marginal;
+  return `<div class="tiles mt12" style="margin-bottom:0">
+      <div class="tile" style="box-shadow:none;background:var(--surface-2)"><div class="tile-label">Marginal rate</div><div class="tile-value">${pct(mr.total)}</div><div class="tile-note">${pct(mr.federal, 0)} fed · ${pct(mr.state, 1)} NY · ${pct(mr.city, 2)} NYC</div></div>
+      <div class="tile" style="box-shadow:none;background:var(--surface-2)"><div class="tile-label">Effective rate</div><div class="tile-value">${pct(taxCents / grossCents)}</div><div class="tile-note">all taxes ÷ gross</div></div>
+    </div>`;
+}
+
+function k401Note(pay) {
   const c = pay.pay;
-  const pp = c.perPaycheck;
-  const parts = [
-    { key: 'take', label: 'Take-home', cents: pp.takeHome, color: 'var(--s1)' },
-    { key: '401k', label: pp.rothDeferral > 0 ? 'Pre-tax 401(k)' : '401(k)', cents: pp.deferral, color: 'var(--s8)' },
-    { key: 'roth401k', label: 'Roth 401(k) · after tax', cents: pp.rothDeferral, color: 'var(--s5)' },
-    { key: 'other', label: 'Other pre-tax (benefits)', cents: pp.otherPreTax, color: 'var(--base)' },
-    { key: 'fica', label: 'Social Security & Medicare', cents: pp.fica, color: 'var(--t1)' },
-    { key: 'fed', label: 'Federal income tax', cents: pp.federal, color: 'var(--t2)' },
-    { key: 'ny', label: 'New York State', cents: pp.state, color: 'var(--t3)' },
-    { key: 'nyc', label: 'New York City', cents: pp.city, color: 'var(--t4)' },
-  ].filter(p => p.cents > 0);
-  const mr = c.marginal;
-  const keep = Math.round((1 - mr.total) * 100);
+  if (!(totalDeferralRate(pay.income) > 0)) return '';
+  const keep = Math.round((1 - c.marginal.total) * 100);
   const keepAfter = Math.round((1 - c.headroom.rateAfter) * 100);
+  const roth = pay.rothDeferralCents > 0;
+  return `<p class="note mt12" style="margin-bottom:0">Each extra $100 into the ${roth ? 'pre-tax ' : ''}401(k) costs about <strong class="ink2">$${keep}</strong> of take-home${c.headroom.usableCents > 0 ? ` for the next ${money(c.headroom.usableCents, { whole: true })} a year; after that, about $${keepAfter}` : ''}.${roth ? ' Into the Roth 401(k), the full $100: no tax break now, tax-free later.' : ''}</p>`;
+}
+
+const STUB_SECTIONS = [['earnings', 'Earnings', 'Gross pay'], ['tax', 'Taxes', 'Total taxes'], ['pretax', 'Before-tax deductions', 'Total before tax'], ['aftertax', 'After-tax deductions', 'Total after tax']];
+const stubColor = l => (l.k401 === 'pretax' || l.k401 === 'match' ? 'var(--s8)' : l.k401 === 'roth' ? 'var(--s5)' : l.group === 'tax' ? 'var(--t2)' : l.group === 'earnings' ? '' : 'var(--base)');
+
+function stubCard(pay) {
+  const s = pay.stub, g = s.gross;
+  const k401 = s.k401.preTax + s.k401.roth;
+  const bar = [
+    { label: 'Take-home', cents: s.net, color: 'var(--s1)' },
+    { label: 'Taxes', cents: s.taxes, color: 'var(--t2)' },
+    { label: 'Pre-tax 401(k)', cents: s.k401.preTax, color: 'var(--s8)' },
+    { label: 'Roth 401(k)', cents: s.k401.roth, color: 'var(--s5)' },
+    { label: 'Other deductions', cents: s.deductions - k401, color: 'var(--base)' },
+  ].filter(p => p.cents > 0);
+  const section = ([group, title, totalLabel]) => {
+    const lines = s.lines.filter(l => l.group === group);
+    if (!lines.length) return '';
+    const total = lines.reduce((a, l) => a + l.cents, 0);
+    return `<div class="stub-sec">${esc(title)}</div><div class="legend" style="margin-top:0">
+      ${lines.map(l => legendRow({ label: l.label, cents: l.cents, color: stubColor(l) }, g)).join('')}
+      ${lines.length > 1 ? legendRow({ label: totalLabel, cents: total, total: true }, g) : ''}
+    </div>`;
+  };
+  const employer = s.lines.filter(l => l.group === 'employer');
+  const diff = s.net - pay.estimatedTakeHomeCents;
+  return `<div class="card">
+    <div class="card-h"><h2>Where gross pay goes</h2><span class="small muted">${money(g)} per paycheck</span></div>
+    ${stackBar(bar, { tall: true })}
+    <div class="small muted mt8">From your ${esc(fmtDate(s.date, { year: true }))} pay stub · percentages are of gross pay</div>
+    ${STUB_SECTIONS.map(section).join('')}
+    <div class="legend" style="margin-top:10px;border-top:1px solid var(--hairline);padding-top:6px">${legendRow({ label: 'Take-home (net pay)', cents: s.net, color: 'var(--s1)', total: true }, g)}</div>
+    ${employer.length ? `<div class="stub-sec">Paid by your employer · not in your pay</div><div class="legend" style="margin-top:0">${employer.map(l => legendRow({ label: l.label, cents: l.cents, color: stubColor(l), noPct: true }, g)).join('')}</div>` : ''}
+    ${rateTiles(pay, s.taxes, g)}
+    ${k401Note(pay)}
+    ${diff ? `<p class="note mt8" style="margin-bottom:0">Ledger’s estimate for the same pay is ${money(pay.estimatedTakeHomeCents)}, ${money(Math.abs(diff))} ${diff > 0 ? 'less' : 'more'} than your stub. The plan uses your stub for every paycheck until your next salary entry starts.</p>` : ''}
+  </div>`;
+}
+
+function estimateCard(pay) {
+  const c = pay.pay, pp = c.perPaycheck;
+  const x = pay.extras || { earnings: [], deductions: [] };
+  const listedPreTax = x.deductions.filter(d => d.pretax).reduce((a, d) => a + d.cents, 0);
+  const legacyPreTax = Math.max(0, pp.otherPreTax - listedPreTax);
+  const ded = d => ({ label: d.label, sub: d.pretax ? 'before tax' : 'after tax', cents: d.cents, color: 'var(--base)', placeholder: d.cents === 0 });
+  const parts = [
+    { label: 'Take-home', cents: pp.takeHome, color: 'var(--s1)' },
+    { label: pp.rothDeferral > 0 ? 'Pre-tax 401(k)' : '401(k)', cents: pp.deferral, color: 'var(--s8)' },
+    { label: 'Roth 401(k) · after tax', cents: pp.rothDeferral, color: 'var(--s5)' },
+    ...x.deductions.filter(d => d.pretax).map(ded),
+    { label: 'Other pre-tax (benefits)', cents: legacyPreTax, color: 'var(--base)' },
+    { label: 'Social Security', cents: pp.socialSecurity, color: 'var(--t1)' },
+    { label: 'Medicare', cents: pp.medicare, color: 'var(--t1)' },
+    { label: 'Federal income tax', cents: pp.federal, color: 'var(--t2)' },
+    { label: 'New York State', cents: pp.state, color: 'var(--t3)' },
+    { label: 'New York City', cents: pp.city, color: 'var(--t4)' },
+    { label: 'NY Paid Family Leave', cents: pp.paidLeave, color: 'var(--t3)' },
+    ...x.deductions.filter(d => !d.pretax).map(ded),
+  ].filter(p => p.cents > 0 || p.placeholder);
+  const taxes = pp.fica + pp.federal + pp.state + pp.city + pp.paidLeave;
+  const salary = pp.gross - pp.otherEarnings;
   const stubDiff = pay.source === 'stub' ? pay.takeHomeCents - pay.estimatedTakeHomeCents : 0;
+  const placeholders = x.deductions.filter(d => d.cents === 0).map(d => d.label);
   return `<div class="card">
     <div class="card-h"><h2>Where gross pay goes</h2><span class="small muted">${money(pp.gross)} per paycheck</span></div>
-    ${stackBar(parts, { tall: true })}
-    <div class="legend">${parts.map(p => `<div class="legend-row"><span class="sw" style="background:${p.color}"></span><span class="lbl">${esc(p.label)}</span><span class="val">${money(p.cents)}<small>${pct(p.cents / pp.gross)}</small></span></div>`).join('')}</div>
-    <div class="tiles mt12" style="margin-bottom:0">
-      <div class="tile" style="box-shadow:none;background:var(--surface-2)"><div class="tile-label">Marginal rate</div><div class="tile-value">${pct(mr.total)}</div><div class="tile-note">${pct(mr.federal, 0)} fed · ${pct(mr.state, 1)} NY · ${pct(mr.city, 2)} NYC</div></div>
-      <div class="tile" style="box-shadow:none;background:var(--surface-2)"><div class="tile-label">Effective rate</div><div class="tile-value">${pct((pp.fica + pp.federal + pp.state + pp.city) / pp.gross)}</div><div class="tile-note">all taxes ÷ gross</div></div>
-    </div>
-    ${totalDeferralRate(pay.income) > 0 ? `<p class="note mt12" style="margin-bottom:0">Each extra $100 into the ${pp.rothDeferral > 0 ? 'pre-tax ' : ''}401(k) costs about <strong class="ink2">$${keep}</strong> of take-home${c.headroom.usableCents > 0 ? ` for the next ${money(c.headroom.usableCents, { whole: true })} a year; after that, about $${keepAfter}` : ''}.${pp.rothDeferral > 0 ? ' Into the Roth 401(k), the full $100: no tax break now, tax-free later.' : ''}</p>` : ''}
+    ${x.earnings.length ? `<div class="small muted" style="margin:-4px 0 8px">Salary ${money(salary)}${x.earnings.map(e => ` + ${esc(e.label)} ${money(e.cents)}`).join('')}</div>` : ''}
+    ${stackBar(parts.filter(p => p.cents > 0), { tall: true })}
+    <div class="legend">${parts.map(p => legendRow(p, pp.gross)).join('')}</div>
+    ${rateTiles(pay, taxes, pp.gross)}
+    ${k401Note(pay)}
+    ${placeholders.length ? `<p class="note mt8" style="margin-bottom:0"><strong class="ink2">Still to fill in:</strong> ${esc(placeholders.join(', '))}. Take-home will drop once they’re in. Add the amounts under Settings → Income.</p>` : ''}
     ${stubDiff ? `<p class="note mt8" style="margin-bottom:0">Your pay stub is ${money(Math.abs(stubDiff))} ${stubDiff < 0 ? 'lower' : 'higher'} than this estimate — usually benefits deductions. The plan uses your stub.</p>` : ''}
-    <p class="note mt8" style="margin-bottom:0">Estimate for a single filer in NYC${c.estimatedTables ? ` using ${c.year} tables (newer ones aren’t published yet)` : ''}. Ignores credits and other income — your pay stub is the authority.</p>
+    <p class="note mt8" style="margin-bottom:0">Estimate for a single filer in NYC${c.estimatedTables ? ` using ${c.year} tax tables (newer ones aren’t published yet)` : ''}. Ignores credits and other income — your pay stub is the authority.</p>
   </div>`;
 }
 
