@@ -418,3 +418,20 @@ dialog.sheet.closing .sheet-panel { transform: translateY(100%); transition: tra
 .search { position: relative; margin-bottom: 10px; }
 .search svg { position: absolute; left: 12px; top: 13px; width: 18px; height: 18px; color: var(--muted); }
 .search input { padding-left: 38px; height: 44px; font-size: 16px; }
+
+/* Pay stub and per-paycheck line editors (Settings → Income). Two lines per row so labels fit on a phone. */
+.ln-row { display: grid; grid-template-columns: minmax(0, 1fr) 112px 28px; grid-template-areas: "label label del" "type amt ."; gap: 6px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--hairline); }
+.ln-row:last-of-type { border-bottom: 0; }
+.ln-row input, .ln-row select { height: 40px; min-width: 0; width: 100%; border-radius: 10px; border: 0; background: var(--surface-2); padding: 0 10px; font-size: 16px; -webkit-appearance: none; appearance: none; }
+.ln-row [data-f="label"] { grid-area: label; }
+.ln-row [data-f="amt"] { grid-area: amt; text-align: right; font-variant-numeric: tabular-nums; }
+.ln-row select { grid-area: type; }
+.ln-del { grid-area: del; width: 28px; height: 28px; border-radius: 50%; color: var(--muted); font-size: 20px; line-height: 1; }
+details.stub > summary { list-style: none; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+details.stub > summary::-webkit-details-marker { display: none; }
+details.stub[open] > summary { margin-bottom: 8px; }
+.stub-sec { font-size: 12.5px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; margin: 14px 0 2px; }
+.legend-row.total .lbl, .legend-row.total .val { font-weight: 650; }
+.legend-row.placeholder .lbl, .legend-row.placeholder .val { color: var(--muted); }
+details.stub > summary .chev { transition: transform .15s; }
+details.stub[open] > summary .chev { transform: rotate(90deg); }
