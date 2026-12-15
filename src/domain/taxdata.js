@@ -23,6 +23,21 @@ export const TAX_YEARS = {
   },
 };
 
+// New York Paid Family Leave: an employee payroll deduction, a share of gross wages up to a yearly
+// maximum. NY DFS sets it each year (usually by September), separately from the income-tax tables.
+export const NY_PFL = {
+  2026: { rate: 0.00432, maxCents: 41191 },
+  2027: { rate: 0.00452, maxCents: 45181 },
+};
+
+/** The Paid Family Leave rate for `year`, falling back to the latest one set (flagged as an estimate). */
+export function nyPfl(year) {
+  if (NY_PFL[year]) return { ...NY_PFL[year], year, estimated: false };
+  const known = Object.keys(NY_PFL).map(Number).sort((a, b) => a - b);
+  const use = known.filter(y => y <= year).pop() ?? known[0];
+  return { ...NY_PFL[use], year: use, estimated: true };
+}
+
 /** The table for `year`, falling back to the latest published year (flagged as an estimate). */
 export function taxYear(year) {
   if (TAX_YEARS[year]) return { ...TAX_YEARS[year], year, estimated: false };

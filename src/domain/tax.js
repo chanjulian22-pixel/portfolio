@@ -1,13 +1,16 @@
 // Gross pay -> take-home. Single filer, NY State + NYC. An estimator, not tax preparation:
-// ignores credits, itemized deductions, other income and the 0.9% additional Medicare tax.
+// ignores credits, itemized deductions, income outside this job and the 0.9% additional Medicare tax.
 //
 // Order matters (see docs/tax-engine.md in the planning notes):
 //   pre-tax 401(k) deferrals reduce income tax but NOT FICA;
 //   Roth 401(k) deferrals reduce neither — they come out of pay after tax;
 //   both share one annual 401(k) limit;
+//   other pay (an allowance) is taxed like salary, and 401(k) percentages apply to it too;
+//   benefits taken before tax (Section 125/132) reduce FICA and income tax; after-tax ones reduce neither;
+//   NY Paid Family Leave is a share of gross pay, up to a yearly maximum;
 //   NYC tax uses the New York State taxable base.
 import { applyRate, roundDiv } from './money.js';
-import { taxYear } from './taxdata.js';
+import { taxYear, nyPfl } from './taxdata.js';
 
 const RATE_SCALE = 100000;
 const scaledRate = r => Math.round(r * RATE_SCALE);
@@ -46,16 +49,21 @@ function marginalAt(w2WagesCents, t) {
 
 /**
  * @param {object} p
- * @param {number} p.annualGrossCents
+ * @param {number} p.annualGrossCents salary
+ * @param {number} [p.otherEarningsCents] annual taxable pay on top of salary (an allowance, a stipend)
  * @param {number} [p.deferralRate] pre-tax 401(k) election, e.g. 0.10
  * @param {number} [p.rothDeferralRate] Roth 401(k) election, e.g. 0.05 (after tax; shares the 401(k) limit)
- * @param {number} [p.otherPreTaxDeductionsCents] annual dental/vision/transit (Section 125/132: reduce FICA and income tax)
+ * @param {number} [p.otherPreTaxDeductionsCents] annual medical/dental/vision/transit (Section 125/132: reduce FICA and income tax)
+ * @param {number} [p.afterTaxDeductionsCents] annual deductions taken after tax (disability insurance and the like)
  * @param {number} p.year tax year
  * @param {number} [p.payPeriodsPerYear]
  */
-export function computePay({ annualGrossCents, deferralRate = 0, rothDeferralRate = 0, otherPreTaxDeductionsCents = 0, year, payPeriodsPerYear = 24 }) {
+export function computePay({ annualGrossCents, otherEarningsCents = 0, deferralRate = 0, rothDeferralRate = 0, otherPreTaxDeductionsCents = 0, afterTaxDeductionsCents = 0, year, payPeriodsPerYear = 24 }) {
   const t = taxYear(year);
-  const gross = annualGrossCents;
+  const pfl = nyPfl(year);
+  const otherEarnings = Math.max(0, otherEarningsCents);
+  const gross = annualGrossCents + otherEarnings;
+  const afterTax = Math.max(0, afterTaxDeductionsCents);
   const deferral = Math.min(applyRate(gross, deferralRate), t.limits.k401);
   // If both elections together pass the limit, the pre-tax part is kept whole and the Roth part is cut.
   const rothDeferral = Math.min(applyRate(gross, rothDeferralRate), t.limits.k401 - deferral);
@@ -72,15 +80,17 @@ export function computePay({ annualGrossCents, deferralRate = 0, rothDeferralRat
   const stateTaxable = Math.max(0, w2Wages - t.nyStandardDeduction);
   const state = applyBrackets(stateTaxable, t.nyBrackets);
   const city = applyBrackets(stateTaxable, t.nycBrackets);
-  const takeHome = gross - deferral - rothDeferral - otherPreTax - fica - federal - state - city;
+  const paidLeave = Math.min(applyRate(gross, pfl.rate), pfl.maxCents);
+  const takeHome = gross - deferral - rothDeferral - otherPreTax - fica - federal - state - city - paidLeave - afterTax;
 
   // Per paycheck: each component rounded on its own, take-home is what's left.
   const per = x => roundDiv(x, payPeriodsPerYear);
   const pp = {
-    gross: per(gross), deferral: per(deferral), rothDeferral: per(rothDeferral), otherPreTax: per(otherPreTax),
-    fica: per(fica), federal: per(federal), state: per(state), city: per(city),
+    gross: per(gross), otherEarnings: per(otherEarnings), deferral: per(deferral), rothDeferral: per(rothDeferral), otherPreTax: per(otherPreTax),
+    socialSecurity: per(socialSecurity), medicare: per(medicare), fica: per(socialSecurity) + per(medicare),
+    federal: per(federal), state: per(state), city: per(city), paidLeave: per(paidLeave), afterTax: per(afterTax),
   };
-  pp.takeHome = pp.gross - pp.deferral - pp.rothDeferral - pp.otherPreTax - pp.fica - pp.federal - pp.state - pp.city;
+  pp.takeHome = pp.gross - pp.deferral - pp.rothDeferral - pp.otherPreTax - pp.fica - pp.federal - pp.state - pp.city - pp.paidLeave - pp.afterTax;
 
   const marginal = marginalAt(w2Wages, t);
   const bracketRoom = Math.max(0, marginal.fedTaxable - marginal.fedFloor);
@@ -90,7 +100,8 @@ export function computePay({ annualGrossCents, deferralRate = 0, rothDeferralRat
   return {
     year: t.year,
     estimatedTables: t.estimated,
-    annual: { gross, deferral, rothDeferral, otherPreTax, ficaWages, socialSecurity, medicare, fica, w2Wages, fedTaxable, federal, stateTaxable, state, city, takeHome },
+    estimatedPaidLeave: pfl.estimated,
+    annual: { gross, otherEarnings, deferral, rothDeferral, otherPreTax, ficaWages, socialSecurity, medicare, fica, w2Wages, fedTaxable, federal, stateTaxable, state, city, paidLeave, afterTax, takeHome },
     perPaycheck: pp,
     marginal: { federal: marginal.federal, state: marginal.state, city: marginal.city, total: marginal.total },
     headroom: {

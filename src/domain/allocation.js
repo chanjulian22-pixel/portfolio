@@ -4,6 +4,7 @@ import { computePay } from './tax.js';
 import { taxYear } from './taxdata.js';
 import { addDays, yearOf } from './dates.js';
 import { applyRate, sum } from './money.js';
+import { incomeExtras, stubTotals } from './paystub.js';
 
 export class AllocationError extends Error {
   constructor(message, detail) { super(message); this.name = 'AllocationError'; this.detail = detail; }
@@ -24,31 +25,42 @@ export function incomeOn(date, incomes) {
  * Take-home and 401(k) amounts for the paycheck on `date`. `deferralCents` is everything you put into
  * the 401(k) — pre-tax and Roth together — since both land in the same account and count toward the
  * same limit; `preTaxDeferralCents` / `rothDeferralCents` split it by tax treatment.
+ *
+ * Take-home comes from, in order: the pay stub's line items (`income.stub`), the take-home you typed
+ * from a stub (`actualTakeHomeCents`), or the estimate — which counts the income's extra pay and
+ * benefit deductions. A stub's 401(k) and match lines also replace the estimated 401(k) amounts.
  */
 export function payFor(date, incomes, payPeriodsPerYear = 24) {
   const income = incomeOn(date, incomes);
   if (!income || !(income.annualGrossCents > 0)) return null;
+  const extras = incomeExtras(income, payPeriodsPerYear);
   const pay = computePay({
     annualGrossCents: income.annualGrossCents,
+    otherEarningsCents: extras.otherEarningsCents,
     deferralRate: income.deferralRate || 0,
     rothDeferralRate: income.rothDeferralRate || 0,
-    otherPreTaxDeductionsCents: income.otherPreTaxDeductionsCents || 0,
+    otherPreTaxDeductionsCents: extras.preTaxCents,
+    afterTaxDeductionsCents: extras.afterTaxCents,
     year: yearOf(date),
     payPeriodsPerYear,
   });
-  const fromStub = Number.isInteger(income.actualTakeHomeCents) && income.actualTakeHomeCents > 0;
+  const stub = stubTotals(income.stub);
+  const typed = Number.isInteger(income.actualTakeHomeCents) && income.actualTakeHomeCents > 0;
   const grossPP = pay.perPaycheck.gross;
-  const preTaxDeferralCents = pay.perPaycheck.deferral;
-  const rothDeferralCents = pay.perPaycheck.rothDeferral;
+  const stub401 = stub && (stub.k401.preTax > 0 || stub.k401.roth > 0);
+  const preTaxDeferralCents = stub401 ? stub.k401.preTax : pay.perPaycheck.deferral;
+  const rothDeferralCents = stub401 ? stub.k401.roth : pay.perPaycheck.rothDeferral;
   const deferralCents = preTaxDeferralCents + rothDeferralCents;
   // Employer match is per pay period: min(what you deferred, pre-tax and Roth, matchRate × this period's gross).
-  const matchCents = Math.min(deferralCents, applyRate(grossPP, income.matchRate || 0));
+  const matchCents = stub && stub.k401.match > 0 ? stub.k401.match : Math.min(deferralCents, applyRate(grossPP, income.matchRate || 0));
   return {
     income,
     pay,
-    takeHomeCents: fromStub ? income.actualTakeHomeCents : pay.perPaycheck.takeHome,
+    extras,
+    stub,
+    takeHomeCents: stub && stub.net > 0 ? stub.net : typed ? income.actualTakeHomeCents : pay.perPaycheck.takeHome,
     estimatedTakeHomeCents: pay.perPaycheck.takeHome,
-    source: fromStub ? 'stub' : 'estimate',
+    source: (stub && stub.net > 0) || typed ? 'stub' : 'estimate',
     deferralCents,
     preTaxDeferralCents,
     rothDeferralCents,
