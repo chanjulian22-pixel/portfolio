@@ -353,6 +353,9 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
 details.data th { color: var(--muted); font-weight: 600; }
 
 /* ---------- sheets ---------- */
+/* The page behind an open sheet is pinned in place, with nothing to scroll (see pinPage in ui.js). */
+html.sheet-open body { min-height: 0; }
+html.sheet-open #main { position: fixed; left: 0; right: 0; }
 dialog.sheet {
   position: fixed; inset: 0; width: 100%; max-width: 640px; height: 100%; max-height: 100%;
   margin: 0 auto; padding: 0; border: 0; background: transparent; color: var(--ink); overflow: hidden;
@@ -375,7 +378,7 @@ dialog.sheet.closing .sheet-panel { transform: translateY(100%); transition: tra
 .text-btn { height: 40px; padding: 0 12px; font-size: 17px; color: var(--ink-2); border-radius: 10px; }
 .text-btn.strong { color: var(--ink); font-weight: 650; }
 .text-btn:disabled { opacity: .35; }
-.sheet-body { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 8px 16px calc(24px + env(safe-area-inset-bottom)); }
+.sheet-body { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 8px 16px calc(24px + env(safe-area-inset-bottom) + var(--keyboard, 0px)); }
 .sheet-body .card { box-shadow: none; }
 .group-h { font-size: 13px; font-weight: 650; color: var(--muted); margin: 18px 4px 8px; }
 
