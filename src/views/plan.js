@@ -6,7 +6,7 @@ import { taxYear } from '../domain/taxdata.js';
 import { parseCents } from '../domain/money.js';
 import { openLines } from '../domain/paychecks.js';
 import { payFor, isAllocatable } from '../domain/allocation.js';
-import { setK401, clearK401 } from '../domain/k401.js';
+import { setK401, clearK401, coversStub, netStays } from '../domain/k401.js';
 import { movable, planMove, addMove, removeMove } from '../domain/moves.js';
 import { monthlyBudget } from '../domain/spending.js';
 import { bucketColor, notice, statusPill } from './common.js';
@@ -245,7 +245,7 @@ function movePreview(m, r, rest) {
 }
 
 /** A take-home from a real stub that no longer matches it, because you changed the 401(k). */
-export const k401Changed = pay => !!pay.k401Edit && pay.source === 'stub' && (!pay.stub || !!pay.stub.edited);
+export const k401Changed = pay => !!pay.k401Edit && pay.source === 'stub' && !pay.netKept && (!pay.stub || !!pay.stub.edited);
 
 /** "6%", "6.5%": a share of gross without a needless ".0". */
 const share = (cents, gross) => (gross > 0 ? `${+(cents / gross * 100).toFixed(1)}%` : '0%');
@@ -288,6 +288,12 @@ export function openK401Sheet(m, date, { onSaved } = {}) {
   const text = { cents: c => (c / 100).toFixed(2), rate: r => String(+(r * 100).toFixed(2)) };
   let unit = edit?.unit || 'cents';
   let once = !!edit?.once;
+  // A real take-home either stays (the amounts were wrong) or moves with the 401(k) (you changed it).
+  // For the paycheck the stub is for there's nothing to ask: it's what you were paid.
+  const real = pay.source === 'stub', fixed = real && coversStub(pay.income, { from: date });
+  const keepAtFirst = real && (edit ? netStays(pay.income, edit) : date <= m.today);
+  let keep = keepAtFirst;
+  const trial = (values, keepNet) => setK401(doc.config.incomes, { date, once, unit, ...values, ...(real && !fixed ? { keepNet } : {}) });
   const first = (edit ? [edit.preTax, edit.roth, edit.match] : [pay.preTaxDeferralCents, pay.rothDeferralCents, pay.matchCents]).map(text[unit]);
   const day = fmtDate(date, { year: false });
   const label = (name, what) => `<label class="field"><span>${what} <span data-unit></span></span><input name="${name}" inputmode="decimal" autocomplete="off" placeholder="0"></label>`;
@@ -300,6 +306,9 @@ export function openK401Sheet(m, date, { onSaved } = {}) {
       <div class="group-h" style="margin-top:4px">Applies to</div>
       <div class="seg" id="k-scope"><button type="button" data-once="0">${esc(day)} and after</button><button type="button" data-once="1">Only ${esc(day)}</button></div>
       <p class="note" id="k-hint" style="margin:8px 4px 14px"></p>
+      ${real && !fixed ? `<div class="group-h">Your take-home</div>
+      <div class="seg" id="k-net"><button type="button" data-keep="1">Stays the same</button><button type="button" data-keep="0">Changes with it</button></div>
+      <p class="note" id="k-net-hint" style="margin:8px 4px 14px"></p>` : ''}
       <div class="card" style="padding:14px 16px">
         <div class="between"><span class="small muted">Into your 401(k)</span><strong id="k-total">—</strong></div>
         <div class="between mt8"><span class="small muted">Take-home</span><strong id="k-home">—</strong></div>
@@ -319,20 +328,24 @@ export function openK401Sheet(m, date, { onSaved } = {}) {
         $('#k-hint', root).textContent = once
           ? 'Every other paycheck stays as it is.'
           : `Every paycheck from ${fmtDate(date, { year: true })} on, including later salaries you’ve already entered.${unit === 'cents' ? ' Dollar amounts stay the same if your pay changes; pick % if your plan takes a percentage.' : ''}`;
+        root.querySelectorAll('[data-keep]').forEach(b => b.classList.toggle('on', (b.dataset.keep === '1') === keep));
+        if ($('#k-net-hint', root)) $('#k-net-hint', root).textContent = keep ? 'The amounts here were wrong, but your pay was right.' : 'You’re changing what you contribute, so your pay changes too.';
         const r = readK401(f, unit);
-        const next = r.error ? null : payFor(date, setK401(doc.config.incomes, { date, once, unit, ...r.values }), m.periods);
+        const next = r.error ? null : payFor(date, trial(r.values, keep), m.periods);
         $('#k-total', root).textContent = next ? `${money(next.deferralCents, { mask: false })}${next.matchCents ? ` + ${money(next.matchCents, { mask: false })} match` : ''}` : '—';
         $('#k-home', root).textContent = next ? money(next.takeHomeCents, { mask: false }) : '—';
         const diff = next ? next.takeHomeCents - pay.takeHomeCents : 0;
         const limit = taxYear(yearOf(date)).limits.k401;
         $('#k-note', root).textContent = [
+          fixed ? 'Take-home stays what this pay stub says you got.' : '',
           diff ? `${money(Math.abs(diff), { mask: false })} ${diff > 0 ? 'more' : 'less'} than now, after the tax change (an estimate).` : '',
           next && !once && next.deferralCents * m.periods > limit ? `A full year at this rate is over the ${money(limit, { whole: true, mask: false })} limit, so contributions stop when you reach it.` : '',
         ].filter(Boolean).join(' ');
       };
       root.addEventListener('input', sync);
       root.addEventListener('click', e => {
-        const u = e.target.closest('[data-unit-pick]')?.dataset.unitPick, o = e.target.closest('[data-once]')?.dataset.once;
+        const u = e.target.closest('[data-unit-pick]')?.dataset.unitPick, o = e.target.closest('[data-once]')?.dataset.once, n = e.target.closest('[data-keep]')?.dataset.keep;
+        if (n != null) { keep = n === '1'; sync(); }
         if (o != null) { once = o === '1'; sync(); }
         if (u && u !== unit) {
           const was = NAMES.map(n => f[n].value);
@@ -356,10 +369,10 @@ export function openK401Sheet(m, date, { onSaved } = {}) {
     onSubmit: form => {
       const f = form.elements;
       const err = msg => { $('#k-err', form).textContent = msg; return false; };
-      if (NAMES.every((n, i) => f[n].value === first[i]) && unit === (edit?.unit || 'cents') && once === !!edit?.once) return;
+      if (NAMES.every((n, i) => f[n].value === first[i]) && unit === (edit?.unit || 'cents') && once === !!edit?.once && keep === keepAtFirst) return;
       const r = readK401(f, unit);
       if (r.error) return err(r.error);
-      const incomes = setK401(doc.config.incomes, { date, once, unit, ...r.values });
+      const incomes = trial(r.values, keep);
       const next = payFor(date, incomes, m.periods);
       if (!(next.takeHomeCents > 0)) return err('That’s more than this paycheck can cover.');
       doc.config.incomes = incomes;
@@ -447,6 +460,7 @@ function stubCard(pay) {
     <div class="small muted mt8">From your ${esc(fmtDate(s.date, { year: true }))} pay stub${s.edited ? ', with the 401(k) amounts you set' : ''} · percentages are of gross pay</div>
     ${STUB_SECTIONS.map(section).join('')}
     <div class="legend" style="margin-top:10px;border-top:1px solid var(--hairline);padding-top:6px">${legendRow({ label: 'Take-home (net pay)', cents: s.net, color: 'var(--s1)', total: true }, g)}</div>
+    ${s.gapCents ? `<p class="note mt8" style="margin-bottom:0"><strong class="ink2">These lines don’t quite add up.</strong> With the 401(k) amounts you entered they leave ${money(s.net + s.gapCents)}, ${money(Math.abs(s.gapCents))} ${s.gapCents > 0 ? 'more' : 'less'} than the take-home on the stub. The plan uses the stub’s take-home.</p>` : ''}
     ${employer.length ? `<div class="stub-sec">Paid by your employer · not in your pay</div><div class="legend" style="margin-top:0">${employer.map(l => legendRow({ label: l.label, cents: l.cents, color: stubColor(l), noPct: true }, g)).join('')}</div>` : ''}
     ${rateTiles(pay, s.taxes, g)}
     ${k401Note(pay)}
