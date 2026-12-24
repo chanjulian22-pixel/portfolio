@@ -1,12 +1,13 @@
 import { doc, ui, saveUi, save, newId } from '../store.js';
 import { stackBar, meter } from '../charts.js';
 import { money, pct, fmtDate, fmtMonth, relDays, esc, ICON, openSheet, toast, $ } from '../ui.js';
-import { daysBetween, yearOf, addDays, addMonths, monthKey } from '../domain/dates.js';
+import { daysBetween, yearOf, addDays, addMonths, monthKey, nextPayday } from '../domain/dates.js';
 import { taxYear } from '../domain/taxdata.js';
 import { parseCents } from '../domain/money.js';
 import { openLines } from '../domain/paychecks.js';
 import { payFor, isAllocatable } from '../domain/allocation.js';
 import { setK401, clearK401, coversStub, netStays } from '../domain/k401.js';
+import { setTakeHome, clearTakeHome } from '../domain/takehome.js';
 import { movable, planMove, addMove, removeMove } from '../domain/moves.js';
 import { monthlyBudget } from '../domain/spending.js';
 import { bucketColor, notice, statusPill } from './common.js';
@@ -65,10 +66,10 @@ export function planView(m) {
   const sentTotal = lines.reduce((a, l) => a + (l.sentCents || 0), 0);
 
   html += `<div class="card">
-    <div class="eyebrow">${esc(fmtDate(sel.date, { weekday: true, year: past ? true : 'auto' }))} · ${esc(relDays(days))} · paycheck ${sel.index} of the month</div>
+    <div class="card-h" style="align-items:flex-start;margin-bottom:0"><div class="eyebrow">${esc(fmtDate(sel.date, { weekday: true, year: past ? true : 'auto' }))} · ${esc(relDays(days))} · paycheck ${sel.index} of the month</div><button class="link" style="flex:none" data-action="edit-takehome" data-date="${sel.date}" aria-label="Edit take-home">Edit${ICON.chevR}</button></div>
     <div class="between" style="align-items:flex-end;margin:4px 0 12px">
-      <div class="big" style="font-size:36px">${money(pay.takeHomeCents)}</div>
-      ${k401Changed(pay) ? statusPill('warn', '401(k) edited') : pay.source === 'stub' ? statusPill('good', 'Pay stub') : `<button data-action="incomes">${statusPill('warn', 'Estimate')}</button>`}
+      <button class="big" style="font-size:36px;text-align:left" data-action="edit-takehome" data-date="${sel.date}">${money(pay.takeHomeCents)}</button>
+      ${pay.source === 'typed' ? statusPill('good', 'Set by you') : k401Changed(pay) ? statusPill('warn', '401(k) edited') : pay.source === 'stub' ? statusPill('good', 'Pay stub') : `<button data-action="incomes">${statusPill('warn', 'Estimate')}</button>`}
     </div>
     ${plan.lines ? stackBar(lines.filter(l => l.cents > 0).map(l => ({ cents: l.cents, color: bucketColor(bucket(l.bucketId)), label: bucket(l.bucketId)?.label })), { tall: true }) : ''}
     <div class="small ink2 mt8">${plan.phase ? `${esc(plan.phase.label)}${plan.extended ? ' (continuing past its end date)' : ''}` : 'No plan phase covers this date — everything goes to the residual bucket.'}</div>
@@ -291,7 +292,7 @@ export function openK401Sheet(m, date, { onSaved } = {}) {
   // A real take-home either stays (the amounts were wrong) or moves with the 401(k) (you changed it).
   // For the paycheck the stub is for there's nothing to ask: it's what you were paid.
   const real = pay.source === 'stub', fixed = real && coversStub(pay.income, { from: date });
-  const keepAtFirst = real && (edit ? netStays(pay.income, edit) : date <= m.today);
+  const keepAtFirst = real && (!edit || netStays(pay.income, edit));
   let keep = keepAtFirst;
   const trial = (values, keepNet) => setK401(doc.config.incomes, { date, once, unit, ...values, ...(real && !fixed ? { keepNet } : {}) });
   const first = (edit ? [edit.preTax, edit.roth, edit.match] : [pay.preTaxDeferralCents, pay.rothDeferralCents, pay.matchCents]).map(text[unit]);
@@ -329,7 +330,7 @@ export function openK401Sheet(m, date, { onSaved } = {}) {
           ? 'Every other paycheck stays as it is.'
           : `Every paycheck from ${fmtDate(date, { year: true })} on, including later salaries you’ve already entered.${unit === 'cents' ? ' Dollar amounts stay the same if your pay changes; pick % if your plan takes a percentage.' : ''}`;
         root.querySelectorAll('[data-keep]').forEach(b => b.classList.toggle('on', (b.dataset.keep === '1') === keep));
-        if ($('#k-net-hint', root)) $('#k-net-hint', root).textContent = keep ? 'The amounts here were wrong, but your pay was right.' : 'You’re changing what you contribute, so your pay changes too.';
+        if ($('#k-net-hint', root)) $('#k-net-hint', root).textContent = keep ? 'The amounts here were wrong, but your pay is right.' : 'You’re changing what you contribute, so your pay changes too.';
         const r = readK401(f, unit);
         const next = r.error ? null : payFor(date, trial(r.values, keep), m.periods);
         $('#k-total', root).textContent = next ? `${money(next.deferralCents, { mask: false })}${next.matchCents ? ` + ${money(next.matchCents, { mask: false })} match` : ''}` : '—';
@@ -337,7 +338,7 @@ export function openK401Sheet(m, date, { onSaved } = {}) {
         const diff = next ? next.takeHomeCents - pay.takeHomeCents : 0;
         const limit = taxYear(yearOf(date)).limits.k401;
         $('#k-note', root).textContent = [
-          fixed ? 'Take-home stays what this pay stub says you got.' : '',
+          pay.source === 'typed' ? 'Take-home stays what you typed for this paycheck.' : fixed ? 'Take-home stays what this pay stub says you got.' : '',
           diff ? `${money(Math.abs(diff), { mask: false })} ${diff > 0 ? 'more' : 'less'} than now, after the tax change (an estimate).` : '',
           next && !once && next.deferralCents * m.periods > limit ? `A full year at this rate is over the ${money(limit, { whole: true, mask: false })} limit, so contributions stop when you reach it.` : '',
         ].filter(Boolean).join(' ');
@@ -380,6 +381,79 @@ export function openK401Sheet(m, date, { onSaved } = {}) {
       toast(once ? `401(k) updated for ${fmtDate(date)} only` : `401(k) updated from ${fmtDate(date)} on`);
       window.dispatchEvent(new Event('ledger:render'));
       onSaved?.();
+    },
+  });
+}
+
+/** Type what a paycheck really pays you. It wins over the pay stub, the estimate and any 401(k) edit. */
+export function openTakeHomeSheet(m, date) {
+  const incomes = doc.config.incomes;
+  const pay = payFor(date, incomes, m.periods);
+  if (!pay) return;
+  const set = pay.takeHomeSet;
+  const { takeHome, ...bare } = pay.income;
+  const under = payFor(date, [bare], m.periods); // what the plan would use if you hadn't typed anything
+  const from = under.source === 'stub' ? (under.stub && !k401Changed(under) ? 'Your pay stub' : 'From your pay stub') : 'Ledger’s estimate';
+  const day = fmtDate(date, { year: false });
+  const next = incomes.filter(i => i.from > date).sort((a, b) => a.from.localeCompare(b.from))[0];
+  const later = nextPayday(addDays(date, 1))?.date;
+  const single = !!next && !(later < next.from); // this salary has no paycheck after this one
+  const until = next ? ` until your next salary starts on ${fmtDate(next.from, { year: true })}` : '';
+  let once = single || !!set?.once;
+  const first = (pay.takeHomeCents / 100).toFixed(2), onceAtFirst = once;
+  const plan = m.planFor([...m.pastPaydays, ...m.upcoming].find(p => p.date === date) || { date, index: 1 });
+  const rest = plan.lines?.find(l => l.residual);
+  const restLabel = m.bucketById[rest?.bucketId]?.label;
+  openSheet({
+    title: 'Take-home pay', submitLabel: 'Save',
+    body: `
+      <label class="field"><span>What you get on ${esc(day)} ($)</span><input name="amount" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${first}"></label>
+      ${single ? '' : `<div class="group-h" style="margin-top:4px">Applies to</div>
+      <div class="seg" id="t-scope"><button type="button" data-once="0">${esc(day)} and after</button><button type="button" data-once="1">Only ${esc(day)}</button></div>`}
+      <p class="note" id="t-hint" style="margin:8px 4px 14px"></p>
+      <div class="card" style="padding:14px 16px">
+        <div class="between"><span class="small muted">${from}</span><strong>${money(under.takeHomeCents, { mask: false })}</strong></div>
+        <div class="small muted mt8" id="t-note"></div>
+      </div>
+      <p class="err" id="t-err"></p>
+      ${set ? `<button type="button" class="btn danger block" id="t-clear">${set.once && takeHome.some(t => !t.once && t.from <= date) ? 'Undo this paycheck’s amount' : under.source === 'stub' ? 'Go back to the pay stub' : 'Go back to the estimate'}</button>` : ''}`,
+    onMount: (root, sheet) => {
+      const f = sheet.form.elements;
+      const sync = () => {
+        root.querySelectorAll('[data-once]').forEach(b => b.classList.toggle('on', (b.dataset.once === '1') === once));
+        $('#t-hint', root).textContent = single ? `Just this paycheck. Your next salary starts on ${fmtDate(next.from, { year: true })} and has its own take-home.`
+          : once ? 'Every other paycheck stays as it is.' : `Every paycheck from ${day} on${until}.`;
+        $('#t-err', root).textContent = '';
+        const cents = parseCents(f.amount.value);
+        const diff = Number.isFinite(cents) && cents > 0 ? cents - pay.takeHomeCents : 0;
+        const short = rest ? -(rest.cents + diff) : 0;
+        $('#t-note', root).textContent = [
+          'What you type here is used instead, whatever your 401(k) or taxes say.',
+          !diff || !restLabel || date < m.today ? '' : short > 0 ? `That’s ${money(short, { mask: false })} less than your plan sends from this paycheck.`
+            : `${restLabel} gets ${money(Math.abs(diff), { mask: false })} ${diff > 0 ? 'more' : 'less'} from this paycheck.`,
+        ].filter(Boolean).join(' ');
+      };
+      root.addEventListener('input', sync);
+      root.addEventListener('click', e => {
+        const o = e.target.closest('[data-once]')?.dataset.once;
+        if (o != null) { once = o === '1'; sync(); }
+      });
+      $('#t-clear', root)?.addEventListener('click', () => {
+        doc.config.incomes = clearTakeHome(doc.config.incomes, date);
+        save(); sheet.close(); toast('Typed take-home removed');
+        window.dispatchEvent(new Event('ledger:render'));
+      });
+      sync();
+    },
+    onSubmit: form => {
+      const value = form.elements.amount.value;
+      if (set && value === first && once === onceAtFirst) return;
+      const cents = parseCents(value);
+      if (!Number.isFinite(cents) || cents <= 0) { $('#t-err', form).textContent = 'Enter the amount that lands in your account.'; return false; }
+      doc.config.incomes = setTakeHome(doc.config.incomes, { date, once, cents });
+      save();
+      toast(once ? `Take-home set for ${fmtDate(date)}` : `Take-home set from ${fmtDate(date)} on`);
+      window.dispatchEvent(new Event('ledger:render'));
     },
   });
 }
@@ -453,14 +527,15 @@ function stubCard(pay) {
     </div>`;
   };
   const employer = s.lines.filter(l => l.group === 'employer');
-  const diff = s.net - pay.estimatedTakeHomeCents;
+  const typed = pay.source === 'typed';
+  const diff = typed ? 0 : s.net - pay.estimatedTakeHomeCents;
   return `<div class="card">
     <div class="card-h"><h2>Where gross pay goes</h2><span class="small muted">${money(g)} per paycheck</span></div>
     ${stackBar(bar, { tall: true })}
     <div class="small muted mt8">From your ${esc(fmtDate(s.date, { year: true }))} pay stub${s.edited ? ', with the 401(k) amounts you set' : ''} · percentages are of gross pay</div>
     ${STUB_SECTIONS.map(section).join('')}
     <div class="legend" style="margin-top:10px;border-top:1px solid var(--hairline);padding-top:6px">${legendRow({ label: 'Take-home (net pay)', cents: s.net, color: 'var(--s1)', total: true }, g)}</div>
-    ${s.gapCents ? `<p class="note mt8" style="margin-bottom:0"><strong class="ink2">These lines don’t quite add up.</strong> With the 401(k) amounts you entered they leave ${money(s.net + s.gapCents)}, ${money(Math.abs(s.gapCents))} ${s.gapCents > 0 ? 'more' : 'less'} than the take-home on the stub. The plan uses the stub’s take-home.</p>` : ''}
+    ${s.gapCents ? `<p class="note mt8" style="margin-bottom:0"><strong class="ink2">These lines don’t quite add up.</strong> ${typed && !s.edited ? 'They' : 'With the 401(k) amounts you entered they'} leave ${money(s.net + s.gapCents)}, ${money(Math.abs(s.gapCents))} ${s.gapCents > 0 ? 'more' : 'less'} than the take-home ${typed ? 'you typed. The plan uses yours.' : 'on the stub. The plan uses the stub’s take-home.'}</p>` : ''}
     ${employer.length ? `<div class="stub-sec">Paid by your employer · not in your pay</div><div class="legend" style="margin-top:0">${employer.map(l => legendRow({ label: l.label, cents: l.cents, color: stubColor(l), noPct: true }, g)).join('')}</div>` : ''}
     ${rateTiles(pay, s.taxes, g)}
     ${k401Note(pay)}
@@ -490,7 +565,8 @@ function estimateCard(pay) {
   ].filter(p => p.cents > 0 || p.placeholder);
   const taxes = pp.fica + pp.federal + pp.state + pp.city + pp.paidLeave;
   const salary = pp.gross - pp.otherEarnings;
-  const stubDiff = pay.source === 'stub' ? pay.takeHomeCents - pay.estimatedTakeHomeCents : 0;
+  const typed = pay.source === 'typed';
+  const stubDiff = pay.source !== 'estimate' ? pay.takeHomeCents - pay.estimatedTakeHomeCents : 0;
   const placeholders = x.deductions.filter(d => d.cents === 0).map(d => d.label);
   return `<div class="card">
     <div class="card-h"><h2>Where gross pay goes</h2><span class="small muted">${money(pp.gross)} per paycheck</span></div>
@@ -499,8 +575,9 @@ function estimateCard(pay) {
     <div class="legend">${parts.map(p => legendRow(p, pp.gross)).join('')}</div>
     ${rateTiles(pay, taxes, pp.gross)}
     ${k401Note(pay)}
-    ${placeholders.length ? `<p class="note mt8" style="margin-bottom:0"><strong class="ink2">Still to fill in:</strong> ${esc(placeholders.join(', '))}. Take-home will drop once they’re in. Add the amounts under Settings → Income.</p>` : ''}
-    ${stubDiff ? `<p class="note mt8" style="margin-bottom:0">Your pay stub is ${money(Math.abs(stubDiff))} ${stubDiff < 0 ? 'lower' : 'higher'} than this estimate — usually benefits deductions. The plan uses your stub.</p>` : ''}
+    ${placeholders.length && !typed ? `<p class="note mt8" style="margin-bottom:0"><strong class="ink2">Still to fill in:</strong> ${esc(placeholders.join(', '))}. Take-home will drop once they’re in. Add the amounts under Settings → Income.</p>` : ''}
+    ${stubDiff && typed ? `<p class="note mt8" style="margin-bottom:0">The take-home you typed is ${money(Math.abs(stubDiff))} ${stubDiff < 0 ? 'lower' : 'higher'} than this estimate. The plan uses yours.</p>` : ''}
+    ${stubDiff && !typed ? `<p class="note mt8" style="margin-bottom:0">Your pay stub is ${money(Math.abs(stubDiff))} ${stubDiff < 0 ? 'lower' : 'higher'} than this estimate — usually benefits deductions. The plan uses your stub.</p>` : ''}
     <p class="note mt8" style="margin-bottom:0">Estimate for a single filer in NYC${c.estimatedTables ? ` using ${c.year} tax tables (newer ones aren’t published yet)` : ''}. Ignores credits and other income — your pay stub is the authority.</p>
   </div>`;
 }
@@ -579,6 +656,7 @@ export const planActions = {
   'pick-paycheck': el => { picked = el.dataset.date; return 'render'; },
   'open-paycheck': el => { picked = el.dataset.date; ui.tab = 'plan'; saveUi(); return 'render'; },
   'paycheck-history': (el, m) => openPaycheckHistory(m),
+  'edit-takehome': (el, m) => openTakeHomeSheet(m, el.dataset.date),
   'edit-k401': (el, m) => openK401Sheet(m, el.dataset.date),
   'move-money': (el, m) => openMoveSheet(m, { from: el.dataset.month }),
   'toggle-sent': (el, m) => {

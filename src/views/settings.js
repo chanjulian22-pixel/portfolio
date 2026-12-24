@@ -53,7 +53,7 @@ function incomesBody(m) {
   return `<div class="card flush"><div class="rows plain" style="margin:0">${list.map(i => {
       const pay = payFor(i.from, [i], m.periods);
       return `<button type="button" class="row" data-action="income" data-id="${esc(i.id)}"><span class="row-main"><span class="row-title" style="display:block">${esc(i.label || 'Salary')} · ${money(i.annualGrossCents, { whole: true, mask: false })}</span>
-        <span class="row-sub" style="display:block">From ${esc(fmtDate(i.from, { year: true }))} · ${pay ? `${money(pay.takeHomeCents, { mask: false })} per paycheck ${pay.source === 'stub' ? '(stub)' : '(estimate)'}` : ''}</span></span><span class="chev">${ICON.chevR}</span></button>`;
+        <span class="row-sub" style="display:block">From ${esc(fmtDate(i.from, { year: true }))} · ${pay ? `${money(pay.takeHomeCents, { mask: false })} per paycheck ${pay.source === 'stub' ? '(stub)' : '(estimate)'}` : ''}${i.takeHome?.length ? ' · some take-home typed by you' : ''}</span></span><span class="chev">${ICON.chevR}</span></button>`;
     }).join('') || '<div class="empty">No salary yet.</div>'}</div></div>
     <button type="button" class="btn block mt12" data-action="income" data-id="">${ICON.plus}Add salary or raise</button>
     <p class="note mt12">Each entry applies from its date until the next one. Take-home is estimated from 2026 NY/NYC tax tables until you enter the real number from a pay stub.</p>`;
@@ -162,6 +162,7 @@ function openIncome(m, id) {
         ${stubLines.length ? `<button type="button" class="btn small danger mt8" id="stub-clear">${ICON.trash}Remove stub</button>` : ''}
       </details>
       <label class="field" id="actual-field"><span>Actual take-home from a pay stub ($ per paycheck)</span><input name="actual" inputmode="decimal" value="${dollars(i.actualTakeHomeCents)}" placeholder="optional — overrides the estimate"></label>
+      ${i.takeHome?.length ? `<p class="note" style="margin:0 4px 14px">You typed your take-home for ${i.takeHome.map(t => `${esc(fmtDate(t.from))}${t.once ? '' : ' and after'} (${money(t.cents, { mask: false })})`).join(', ')}. The plan uses that. Change it on the Plan tab.</p>` : ''}
       <p class="err" id="i-err"></p>
       ${i.id ? `<button type="button" class="btn danger block" id="i-del">${ICON.trash}Delete</button>` : ''}`,
     onMount: (root, sheet) => {

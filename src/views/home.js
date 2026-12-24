@@ -176,7 +176,7 @@ function paycheckCard(m) {
   return `<button class="card" data-tab="plan" style="display:block;width:100%;text-align:left">
     <div class="card-h"><h2>Next paycheck</h2><span class="link">${esc(fmtDate(m.next.date, { weekday: true }))} · ${relDays(days)}${ICON.chevR}</span></div>
     <div class="between" style="align-items:flex-end;margin-bottom:12px">
-      <div><div class="big">${money(plan.pay.takeHomeCents)}</div><div class="small ink2">${k401Changed(plan.pay) ? 'Take-home from your pay stub, with your 401(k) change' : plan.pay.source === 'stub' ? 'Take-home from your pay stub' : 'Estimated take-home'}</div></div>
+      <div><div class="big">${money(plan.pay.takeHomeCents)}</div><div class="small ink2">${k401Changed(plan.pay) ? 'Take-home from your pay stub, with your 401(k) change' : plan.pay.source === 'typed' ? 'Take-home you entered' : plan.pay.source === 'stub' ? 'Take-home from your pay stub' : 'Estimated take-home'}</div></div>
       <span class="small muted">${sent}/${lines.length} sent</span>
     </div>
     ${stackBar(parts)}
@@ -218,8 +218,8 @@ export function alerts(m) {
   }
   const cur = m.config.incomes.filter(i => i.from <= m.today).sort((a, b) => b.from.localeCompare(a.from))[0];
   const nextInc = m.config.incomes.filter(i => i.from > m.today).sort((a, b) => a.from.localeCompare(b.from))[0];
-  if (nextInc && !Number.isInteger(nextInc.actualTakeHomeCents)) out.push({ icon: ICON.info, text: `From ${esc(fmtDate(nextInc.from))} your take-home is an estimate. Enter your first pay stub to make it exact.`, action: '<button class="btn small" data-action="incomes">Income</button>' });
-  else if (cur && !Number.isInteger(cur.actualTakeHomeCents)) out.push({ icon: ICON.info, text: 'Your take-home is an estimate. Enter the number from a pay stub.', action: '<button class="btn small" data-action="incomes">Income</button>' });
+  if (nextInc && !Number.isInteger(nextInc.actualTakeHomeCents) && !nextInc.takeHome?.length) out.push({ icon: ICON.info, text: `From ${esc(fmtDate(nextInc.from))} your take-home is an estimate. Enter your first pay stub to make it exact.`, action: '<button class="btn small" data-action="incomes">Income</button>' });
+  else if (cur && !Number.isInteger(cur.actualTakeHomeCents) && !cur.takeHome?.length) out.push({ icon: ICON.info, text: 'Your take-home is an estimate. Enter the number from a pay stub.', action: '<button class="btn small" data-action="incomes">Income</button>' });
   const proj = m.projection(24);
   if (proj?.errors.length) out.push({ tone: 'bad', icon: ICON.alert, text: `Your plan over-commits ${proj.errors.length} paycheck${proj.errors.length > 1 ? 's' : ''} (first ${esc(fmtDate(proj.errors[0].date))}): ${esc(proj.errors[0].message)}`, action: '<button class="btn small" data-action="edit-phases">Fix plan</button>' });
   const missed = proj?.paychecks.filter(p => p.missedMatchCents > 0) || [];
