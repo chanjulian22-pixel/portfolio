@@ -2,7 +2,7 @@ import { doc, ui, saveUi, save } from './store.js';
 import { model, invalidate } from './model.js';
 import { prices, refreshQuotes } from './prices.js';
 import { mountCharts, clearCharts } from './charts.js';
-import { $, ICON, toast, view, todayISO } from './ui.js';
+import { $, ICON, toast, view, todayISO, pageScroll, scrollPageToTop } from './ui.js';
 import { homeView, homeActions } from './views/home.js';
 import { spendingView, spendingActions, openTxSheet } from './views/spending.js';
 import { planView, planActions } from './views/plan.js';
@@ -47,7 +47,7 @@ function render(opts = {}) {
     main.classList.remove('enter');
     void main.offsetWidth;
     main.classList.add('enter');
-    window.scrollTo(0, 0);
+    scrollPageToTop();
   }
   lastTab = tab.id;
   $('#tabbar').innerHTML = TABS.map(t => `<button class="tab${t.id === tab.id ? ' on' : ''}" data-tab="${t.id}" aria-current="${t.id === tab.id ? 'page' : 'false'}">${t.icon}<span>${t.label}</span></button>`).join('');
@@ -135,7 +135,7 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', applyThe
 
 let resizeT;
 window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => mountCharts($('#main')), 120); });
-window.addEventListener('scroll', () => { $('.top').classList.toggle('scrolled', window.scrollY > 4); }, { passive: true });
+window.addEventListener('scroll', () => { $('.top').classList.toggle('scrolled', pageScroll() > 4); }, { passive: true });
 
 let lastAuto = 0;
 setInterval(() => {

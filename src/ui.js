@@ -120,6 +120,43 @@ export function toast(msg, isErr = false) {
   toastTimer = setTimeout(() => t.classList.remove('show'), 3200);
 }
 
+// ---------- page behind a sheet ----------
+// iOS draws the text cursor of a field inside a fixed panel (every sheet) too low when the page behind
+// it is scrolled down (WebKit bugs 176896 and 300690), and the keyboard can scroll that page further.
+// So while a sheet is open the page is pinned where it is and has nothing to scroll; closing the last
+// sheet puts it back.
+let pinned = null; // { y: where the page was scrolled to, top: where <main> starts on the page }
+const placeMain = main => { main.style.top = `${pinned.top - pinned.y}px`; };
+
+function pinPage() {
+  const main = document.getElementById('main');
+  if (pinned || !main) return;
+  pinned = { y: Math.max(0, window.scrollY), top: main.offsetTop };
+  placeMain(main);
+  document.documentElement.classList.add('sheet-open');
+}
+function unpinPage() {
+  if (!pinned || document.querySelector('dialog.sheet')) return;
+  const { y } = pinned;
+  pinned = null;
+  document.documentElement.classList.remove('sheet-open');
+  document.getElementById('main').style.top = '';
+  window.scrollTo(0, y);
+}
+/** How far down the page is, whether or not a sheet has it pinned. */
+export const pageScroll = () => (pinned ? pinned.y : window.scrollY);
+export function scrollPageToTop() {
+  if (!pinned) return window.scrollTo(0, 0);
+  pinned.y = 0;
+  placeMain(document.getElementById('main'));
+}
+// Room under a sheet's last field while the keyboard covers the bottom of the screen.
+globalThis.visualViewport?.addEventListener('resize', () => {
+  const vv = window.visualViewport;
+  const covered = vv.scale > 1.01 ? 0 : Math.round(window.innerHeight - vv.height);
+  document.documentElement.style.setProperty('--keyboard', `${covered > 120 ? covered : 0}px`);
+});
+
 // ---------- sheets ----------
 /**
  * Full-height sheet with Cancel · Title · Save.
@@ -157,7 +194,7 @@ export function openSheet({ title, body, submitLabel, onSubmit, onMount, onClose
       window.removeEventListener('ledger:rendered', onRendered);
       const t = d.querySelector('#toast');
       if (t) document.body.appendChild(t);
-      setTimeout(() => { d.close(); d.remove(); onClose?.(); }, 200);
+      setTimeout(() => { d.close(); d.remove(); unpinPage(); onClose?.(); }, 200);
     },
     setBody(html) {
       const b = d.querySelector('.sheet-body');
@@ -177,6 +214,7 @@ export function openSheet({ title, body, submitLabel, onSubmit, onMount, onClose
     const ok = await onSubmit(form, sheet);
     if (ok !== false) sheet.close();
   });
+  pinPage();
   d.showModal();
   onMount?.(d.querySelector('.sheet-body'), sheet);
   return sheet;

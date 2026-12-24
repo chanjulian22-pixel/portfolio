@@ -2,6 +2,7 @@
 // except ticker symbols to Finnhub for prices. Export a backup from Settings now and then.
 import { parseCents } from './domain/money.js';
 import { cleanEarnings, cleanDeductions, cleanStub } from './domain/paystub.js';
+import { cleanK401 } from './domain/k401.js';
 import { DEMO, demoDoc } from './demo.js';
 
 const KEY = 'ledger.v2';
@@ -166,11 +167,11 @@ export function exportJSON() {
   return JSON.stringify({ ...doc, exported: new Date().toISOString() }, null, 2);
 }
 
-/** An income with its optional pay-stub lists checked (bad rows dropped, empty lists left out). */
+/** An income with its optional pay-stub lists and 401(k) edits checked (bad rows dropped, empty lists left out). */
 function cleanIncome(i) {
-  const { earnings, deductions, stub, ...rest } = i;
-  const e = cleanEarnings(earnings), d = cleanDeductions(deductions), st = cleanStub(stub);
-  return { ...rest, ...(e.length ? { earnings: e } : {}), ...(d.length ? { deductions: d } : {}), ...(st ? { stub: st } : {}) };
+  const { earnings, deductions, stub, k401, ...rest } = i;
+  const e = cleanEarnings(earnings), d = cleanDeductions(deductions), st = cleanStub(stub), k = cleanK401(k401);
+  return { ...rest, ...(e.length ? { earnings: e } : {}), ...(d.length ? { deductions: d } : {}), ...(st ? { stub: st } : {}), ...(k.length ? { k401: k } : {}) };
 }
 
 /**
