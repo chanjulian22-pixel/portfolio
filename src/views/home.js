@@ -7,6 +7,7 @@ import { txRow, sortTx, notice, bucketColor, deltaHtml } from './common.js';
 import { dividendCheck, pendingBuys, returnsFor } from './invest.js';
 import { outstandingWork } from '../domain/spending.js';
 import { cardAlerts, payBar } from './cards.js';
+import { k401Changed } from './plan.js';
 
 export function homeView(m) {
   if (!m.hasData) return { title: 'Ledger', html: onboarding() };
@@ -175,7 +176,7 @@ function paycheckCard(m) {
   return `<button class="card" data-tab="plan" style="display:block;width:100%;text-align:left">
     <div class="card-h"><h2>Next paycheck</h2><span class="link">${esc(fmtDate(m.next.date, { weekday: true }))} · ${relDays(days)}${ICON.chevR}</span></div>
     <div class="between" style="align-items:flex-end;margin-bottom:12px">
-      <div><div class="big">${money(plan.pay.takeHomeCents)}</div><div class="small ink2">${plan.pay.source === 'stub' ? 'Take-home from your pay stub' : 'Estimated take-home'}</div></div>
+      <div><div class="big">${money(plan.pay.takeHomeCents)}</div><div class="small ink2">${k401Changed(plan.pay) ? 'Take-home from your pay stub, with your 401(k) change' : plan.pay.source === 'stub' ? 'Take-home from your pay stub' : 'Estimated take-home'}</div></div>
       <span class="small muted">${sent}/${lines.length} sent</span>
     </div>
     ${stackBar(parts)}

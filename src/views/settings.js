@@ -4,10 +4,11 @@ import { money, pct, fmtDate, esc, ICON, openSheet, toast, todayISO, $, $$ } fro
 import { computePay } from '../domain/tax.js';
 import { payFor, validatePhases, isAllocatable, isAsset } from '../domain/allocation.js';
 import { incomeExtras, stubTotals, cleanStub } from '../domain/paystub.js';
-import { addDays, addMonths, yearOf } from '../domain/dates.js';
+import { addDays, addMonths, yearOf, paydaysBetween } from '../domain/dates.js';
 import { parseCents } from '../domain/money.js';
 import { loanBalance } from '../domain/balances.js';
 import { bucketColor } from './common.js';
+import { openK401Sheet } from './plan.js';
 import { DEMO } from '../demo.js';
 
 const rerender = () => window.dispatchEvent(new Event('ledger:render'));
@@ -96,6 +97,30 @@ const toStubLines = rows => rows.map(r => {
   return { label: r.label, cents: r.cents, group, ...(k401 ? { k401 } : {}) };
 });
 
+/** The payday to edit a salary's 401(k) from: its next one, or its last if a later salary has taken over. */
+function k401Payday(i, today) {
+  const nextFrom = doc.config.incomes.map(x => x.from).filter(f => f > i.from).sort()[0];
+  const end = nextFrom ? addDays(nextFrom, -1) : '9999-12-31';
+  const start = i.from > today ? i.from : today;
+  const upcoming = paydaysBetween(start, addMonths(start, 2)).find(p => p.date <= end);
+  return (upcoming || (nextFrom ? paydaysBetween(i.from, end).pop() : null))?.date || null;
+}
+
+/** A salary's 401(k) when its pay stub or your own edit decides it (its percentages wouldn't change anything). */
+function k401Follows(id, m) {
+  const i = doc.config.incomes.find(x => x.id === id);
+  const s = stubTotals(i?.stub)?.k401;
+  if (!i || !(i.k401?.length || s?.preTax > 0 || s?.roth > 0)) return null;
+  const date = k401Payday(i, m.today);
+  const pay = date && payFor(date, doc.config.incomes, m.periods);
+  return pay ? { date, pay } : null;
+}
+const k401Now = ({ date, pay }) => {
+  const parts = [[pay.preTaxDeferralCents, 'before tax'], [pay.rothDeferralCents, 'Roth'], [pay.matchCents, 'match']].filter(([c]) => c > 0);
+  const e = pay.k401Edit;
+  return `<strong class="ink2">${parts.map(([c, l]) => `${money(c, { mask: false })} ${l}`).join(' + ') || 'Nothing goes in'}</strong> on the ${esc(fmtDate(date))} paycheck, ${!e ? 'from the pay stub' : e.once ? 'set by you for that paycheck' : `set by you from ${esc(fmtDate(e.origin || e.from))} on`}.`;
+};
+
 function openIncome(m, id) {
   const i = doc.config.incomes.find(x => x.id === id) || { id: '', label: '', from: todayISO(), annualGrossCents: 0, deferralRate: 0, rothDeferralRate: 0, matchRate: 0, otherPreTaxDeductionsCents: 0, actualTakeHomeCents: null };
   const extras = [
@@ -103,6 +128,10 @@ function openIncome(m, id) {
     ...(i.deductions || []).map(d => ({ ...d, kind: d.pretax ? 'pretax' : 'aftertax' })),
   ];
   const stubLines = (i.stub?.lines || []).map(l => ({ ...l, kind: l.k401 ? `${l.group}:${l.k401}` : l.group }));
+  let follows = k401Follows(i.id, m);
+  const pctField = (name, label, rate) => follows
+    ? `<input type="hidden" name="${name}" value="${+((rate || 0) * 100).toFixed(2) || ''}">`
+    : `<label class="field"><span>${label}</span><input name="${name}" inputmode="decimal" value="${+((rate || 0) * 100).toFixed(2) || ''}" placeholder="0"></label>`;
   openSheet({
     title: i.id ? 'Edit salary' : 'New salary', submitLabel: 'Save',
     body: `
@@ -111,11 +140,11 @@ function openIncome(m, id) {
         <label class="field"><span>Starts</span><input name="from" type="date" value="${esc(i.from)}"></label>
         <label class="field"><span>Annual gross ($)</span><input name="gross" inputmode="decimal" value="${i.annualGrossCents ? (i.annualGrossCents / 100).toFixed(0) : ''}"></label>
       </div>
-      <div class="grid2">
-        <label class="field"><span>Pre-tax 401(k) %</span><input name="def" inputmode="decimal" value="${+(i.deferralRate * 100).toFixed(2) || ''}" placeholder="0"></label>
-        <label class="field"><span>Roth 401(k) %</span><input name="roth" inputmode="decimal" value="${+((i.rothDeferralRate || 0) * 100).toFixed(2) || ''}" placeholder="0"></label>
-      </div>
-      <label class="field"><span>Employer match %</span><input name="match" inputmode="decimal" value="${+(i.matchRate * 100).toFixed(2) || ''}" placeholder="0"></label>
+      <div${follows ? '' : ' class="grid2"'}>${pctField('def', 'Pre-tax 401(k) %', i.deferralRate)}${pctField('roth', 'Roth 401(k) %', i.rothDeferralRate)}</div>
+      ${pctField('match', 'Employer match %', i.matchRate)}
+      ${follows ? `<div class="card" style="padding:14px 16px">
+        <div class="between"><span class="eyebrow">401(k) contributions</span><button type="button" class="btn small" id="inc-k401">Change</button></div>
+        <p class="small muted" id="inc-k401-now" style="margin:8px 0 0">${k401Now(follows)}</p></div>` : ''}
       ${i.otherPreTaxDeductionsCents ? `<label class="field"><span>Other pre-tax deductions ($ per year)</span><input name="other" inputmode="decimal" value="${(i.otherPreTaxDeductionsCents / 100).toFixed(2)}"><div class="hint">Older single total. You can list each deduction below instead and clear this.</div></label>` : '<input type="hidden" name="other" value="">'}
       <div class="card" style="padding:14px 16px">
         <div class="eyebrow">Each paycheck: extra pay and deductions</div>
@@ -144,6 +173,7 @@ function openIncome(m, id) {
         const r = computePay({
           annualGrossCents: gross, otherEarningsCents: x.otherEarningsCents,
           deferralRate: (Number(f.def.value) || 0) / 100, rothDeferralRate: (Number(f.roth.value) || 0) / 100,
+          k401PerPaycheck: follows ? { preTaxCents: follows.pay.preTaxDeferralCents, rothCents: follows.pay.rothDeferralCents } : null,
           otherPreTaxDeductionsCents: x.preTaxCents + (parseCents(f.other.value) || 0), afterTaxDeductionsCents: x.afterTaxCents,
           year: yearOf(f.from.value || todayISO()), payPeriodsPerYear: m.periods,
         });
@@ -176,6 +206,9 @@ function openIncome(m, id) {
         const del = e.target.closest('[data-del-line]');
         if (del) { del.closest('.ln-row').remove(); est(); stubSum(); }
       });
+      $('#inc-k401', root)?.addEventListener('click', () => openK401Sheet(m, follows.date, {
+        onSaved: () => { follows = k401Follows(i.id, m) || follows; $('#inc-k401-now', root).innerHTML = k401Now(follows); est(); },
+      }));
       $('#stub-clear', root)?.addEventListener('click', () => {
         if (!confirm('Remove this pay stub? The plan goes back to the estimate (or the take-home you typed).')) return;
         $('#stub-rows', root).innerHTML = '';
@@ -216,7 +249,8 @@ function openIncome(m, id) {
       const actual = stub ? stubTotals(stub).net : f.actual.value.trim() ? parseCents(f.actual.value) : null;
       if (actual != null && !(actual > 0)) return err('Take-home should be a dollar amount.');
       const { earnings, deductions } = toExtras(extraRows);
-      const { earnings: _e, deductions: _d, stub: _s, ...base } = i;
+      // From the saved copy, not the one this sheet opened with: its 401(k) may have been changed since.
+      const { earnings: _e, deductions: _d, stub: _s, ...base } = doc.config.incomes.find(x => x.id === i.id) || i;
       const rec = {
         ...base, id: i.id || newId('i'), label: f.label.value.trim(), from: f.from.value, annualGrossCents: gross,
         deferralRate: def / 100, rothDeferralRate: roth / 100, matchRate: match / 100, otherPreTaxDeductionsCents: parseCents(f.other.value) || 0, actualTakeHomeCents: actual,

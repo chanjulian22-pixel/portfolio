@@ -5,7 +5,8 @@ import { daysBetween, yearOf, addDays } from '../domain/dates.js';
 import { taxYear } from '../domain/taxdata.js';
 import { parseCents } from '../domain/money.js';
 import { openLines } from '../domain/paychecks.js';
-import { totalDeferralRate } from '../domain/allocation.js';
+import { payFor } from '../domain/allocation.js';
+import { setK401, clearK401 } from '../domain/k401.js';
 import { bucketColor, notice, statusPill } from './common.js';
 import { liveAccountFor, openBuySheet, removeContribution, addSent } from './invest.js';
 import { model } from '../model.js';
@@ -63,7 +64,7 @@ export function planView(m) {
     <div class="eyebrow">${esc(fmtDate(sel.date, { weekday: true, year: past ? true : 'auto' }))} · ${esc(relDays(days))} · paycheck ${sel.index} of the month</div>
     <div class="between" style="align-items:flex-end;margin:4px 0 12px">
       <div class="big" style="font-size:36px">${money(pay.takeHomeCents)}</div>
-      ${pay.source === 'stub' ? statusPill('good', 'Pay stub') : `<button data-action="incomes">${statusPill('warn', 'Estimate')}</button>`}
+      ${k401Changed(pay) ? statusPill('warn', '401(k) edited') : pay.source === 'stub' ? statusPill('good', 'Pay stub') : `<button data-action="incomes">${statusPill('warn', 'Estimate')}</button>`}
     </div>
     ${plan.lines ? stackBar(lines.filter(l => l.cents > 0).map(l => ({ cents: l.cents, color: bucketColor(bucket(l.bucketId)), label: bucket(l.bucketId)?.label })), { tall: true }) : ''}
     <div class="small ink2 mt8">${plan.phase ? `${esc(plan.phase.label)}${plan.extended ? ' (continuing past its end date)' : ''}` : 'No plan phase covers this date — everything goes to the residual bucket.'}</div>
@@ -108,26 +109,7 @@ export function planView(m) {
     </div>`;
   }
 
-  // 401(k): pre-tax and Roth deferrals plus the match, all paid by payroll
-  if (pay.deferralCents > 0) {
-    const k = m.buckets.find(b => b.kind === 'pretax');
-    const limit = taxYear(yearOf(sel.date)).limits.k401;
-    const ytd = m.ytd[k?.id] || 0;
-    // The projection stops deferrals at the annual limit; the Roth part is the one cut first.
-    const total = plan.deferralCents ?? pay.deferralCents;
-    const preTax = Math.min(pay.preTaxDeferralCents, total);
-    const roth = total - preTax;
-    html += `<div class="card">
-      <div class="card-h"><h2>401(k)${pay.rothDeferralCents > 0 ? '' : ' · before tax'}</h2><span class="small muted">not part of take-home</span></div>
-      <div class="legend" style="margin-top:0">
-        ${pay.preTaxDeferralCents > 0 ? `<div class="legend-row"><span class="sw" style="background:${bucketColor(k)}"></span><span class="lbl">${pay.rothDeferralCents > 0 ? 'Before tax' : 'Your deferral'}<small>${pct(pay.income.deferralRate, 0)} of gross · lowers your taxes now</small></span><span class="val">${money(preTax)}</span></div>` : ''}
-        ${pay.rothDeferralCents > 0 ? `<div class="legend-row"><span class="sw" style="background:var(--s5)"></span><span class="lbl">Roth<small>${pct(pay.income.rothDeferralRate, 0)} of gross · after tax, tax-free later</small></span><span class="val">${money(roth)}</span></div>` : ''}
-        <div class="legend-row"><span class="sw" style="background:${bucketColor(k)};opacity:.5"></span><span class="lbl">Employer match<small>${pct(pay.income.matchRate, 0)} of gross, per paycheck</small></span><span class="val">${money(plan.matchCents ?? pay.matchCents)}</span></div>
-      </div>
-      <div class="mt12">${meter(ytd / limit, { color: bucketColor(k), thin: true })}</div>
-      <div class="meter-legend"><span>${money(ytd, { whole: true })} deferred in ${yearOf(m.today)}</span><span>limit ${money(limit, { whole: true })}</span></div>
-    </div>`;
-  }
+  html += k401Card(m, sel, plan, pay);
 
   html += taxCard(pay);
   if (plan.phase) {
@@ -140,6 +122,148 @@ export function planView(m) {
     html += `<button class="btn block" data-action="edit-phases">Edit plan</button>`;
   }
   return { title: 'Plan', html, after };
+}
+
+/** A take-home from a real stub that no longer matches it, because you changed the 401(k). */
+export const k401Changed = pay => !!pay.k401Edit && pay.source === 'stub' && (!pay.stub || !!pay.stub.edited);
+
+/** "6%", "6.5%": a share of gross without a needless ".0". */
+const share = (cents, gross) => (gross > 0 ? `${+(cents / gross * 100).toFixed(1)}%` : '0%');
+
+// 401(k): pre-tax and Roth deferrals plus the match, all paid by payroll. The percentages come from the
+// amounts shown, so the two can't disagree.
+function k401Card(m, sel, plan, pay) {
+  const k = m.buckets.find(b => b.kind === 'pretax');
+  if (!k && !(pay.deferralCents > 0) && !pay.k401Edit) return '';
+  const limit = taxYear(yearOf(sel.date)).limits.k401;
+  const ytd = m.ytd[k?.id] || 0;
+  // The projection stops deferrals at the annual limit; the Roth part is the one cut first.
+  const total = plan.deferralCents ?? pay.deferralCents;
+  const preTax = Math.min(pay.preTaxDeferralCents, total);
+  const roth = total - preTax;
+  const row = (color, label, sub, cents) => `<div class="legend-row"><span class="sw" style="background:${color}"></span><span class="lbl">${label}<small>${sub}</small></span><span class="val">${money(cents)}</span></div>`;
+  const edit = pay.k401Edit;
+  return `<div class="card">
+      <div class="card-h"><h2>401(k)</h2><button class="link" data-action="edit-k401" data-date="${sel.date}" aria-label="Edit 401(k) contributions">Edit${ICON.chevR}</button></div>
+      <div class="small muted" style="margin:-6px 0 4px">Taken out by payroll, before your take-home${edit ? `. <strong class="ink2">${edit.once ? 'You set this paycheck’s amounts.' : `You set these amounts from ${esc(fmtDate(edit.origin || edit.from))} on.`}</strong>` : ''}</div>
+      <div class="legend" style="margin-top:0">
+        ${pay.preTaxDeferralCents > 0 ? row(bucketColor(k), 'Before tax', `${share(preTax, pay.grossCents)} of gross · lowers your taxes now`, preTax) : ''}
+        ${pay.rothDeferralCents > 0 ? row('var(--s5)', 'Roth', `${share(roth, pay.grossCents)} of gross · after tax, tax-free later`, roth) : ''}
+        ${pay.deferralCents > 0 ? row(`${bucketColor(k)};opacity:.5`, 'Employer match', `${share(plan.matchCents ?? pay.matchCents, pay.grossCents)} of gross, per paycheck`, plan.matchCents ?? pay.matchCents) : '<div class="small ink2" style="padding:8px 0">Nothing goes in from this paycheck.</div>'}
+      </div>
+      <div class="mt12">${meter(ytd / limit, { color: bucketColor(k), thin: true })}</div>
+      <div class="meter-legend"><span>${money(ytd, { whole: true })} deferred in ${yearOf(m.today)}</span><span>limit ${money(limit, { whole: true })}</span></div>
+    </div>`;
+}
+
+/**
+ * Change what goes into the 401(k): dollars or percent, for one paycheck or from it on. Opened from
+ * the Plan tab's 401(k) card, and from a salary whose 401(k) comes from its pay stub.
+ */
+export function openK401Sheet(m, date, { onSaved } = {}) {
+  const pay = payFor(date, doc.config.incomes, m.periods);
+  if (!pay) return;
+  const gross = pay.grossCents, edit = pay.k401Edit;
+  const NAMES = ['pretax', 'roth', 'match'];
+  const text = { cents: c => (c / 100).toFixed(2), rate: r => String(+(r * 100).toFixed(2)) };
+  let unit = edit?.unit || 'cents';
+  let once = !!edit?.once;
+  const first = (edit ? [edit.preTax, edit.roth, edit.match] : [pay.preTaxDeferralCents, pay.rothDeferralCents, pay.matchCents]).map(text[unit]);
+  const day = fmtDate(date, { year: false });
+  const label = (name, what) => `<label class="field"><span>${what} <span data-unit></span></span><input name="${name}" inputmode="decimal" autocomplete="off" placeholder="0"></label>`;
+  openSheet({
+    title: '401(k) contributions', submitLabel: 'Save',
+    body: `
+      <div class="seg" id="k-unit" style="margin:4px 0 14px"><button type="button" data-unit-pick="cents">$ per paycheck</button><button type="button" data-unit-pick="rate">% of pay</button></div>
+      <div class="grid2">${label('pretax', 'Before tax')}${label('roth', 'Roth')}</div>
+      ${label('match', 'Employer match')}
+      <div class="group-h" style="margin-top:4px">Applies to</div>
+      <div class="seg" id="k-scope"><button type="button" data-once="0">${esc(day)} and after</button><button type="button" data-once="1">Only ${esc(day)}</button></div>
+      <p class="note" id="k-hint" style="margin:8px 4px 14px"></p>
+      <div class="card" style="padding:14px 16px">
+        <div class="between"><span class="small muted">Into your 401(k)</span><strong id="k-total">—</strong></div>
+        <div class="between mt8"><span class="small muted">Take-home</span><strong id="k-home">—</strong></div>
+        <div class="small muted mt8" id="k-note"></div>
+      </div>
+      <p class="err" id="k-err"></p>
+      ${edit ? `<button type="button" class="btn danger block" id="k-clear">${edit.once ? 'Undo this paycheck’s change' : pay.income.stub ? 'Go back to the pay stub’s amounts' : 'Go back to the salary’s percentages'}</button>` : ''}`,
+    onMount: (root, sheet) => {
+      const f = sheet.form.elements;
+      const show = vals => NAMES.forEach((n, i) => { f[n].value = vals[i]; });
+      show(first);
+      let seen = null; // the values each unit showed at the last switch, so flipping back and forth never drifts
+      const sync = () => {
+        root.querySelectorAll('[data-unit-pick]').forEach(b => b.classList.toggle('on', b.dataset.unitPick === unit));
+        root.querySelectorAll('[data-once]').forEach(b => b.classList.toggle('on', (b.dataset.once === '1') === once));
+        root.querySelectorAll('[data-unit]').forEach(s => { s.textContent = unit === 'cents' ? '($)' : '(%)'; });
+        $('#k-hint', root).textContent = once
+          ? 'Every other paycheck stays as it is.'
+          : `Every paycheck from ${fmtDate(date, { year: true })} on, including later salaries you’ve already entered.${unit === 'cents' ? ' Dollar amounts stay the same if your pay changes; pick % if your plan takes a percentage.' : ''}`;
+        const r = readK401(f, unit);
+        const next = r.error ? null : payFor(date, setK401(doc.config.incomes, { date, once, unit, ...r.values }), m.periods);
+        $('#k-total', root).textContent = next ? `${money(next.deferralCents, { mask: false })}${next.matchCents ? ` + ${money(next.matchCents, { mask: false })} match` : ''}` : '—';
+        $('#k-home', root).textContent = next ? money(next.takeHomeCents, { mask: false }) : '—';
+        const diff = next ? next.takeHomeCents - pay.takeHomeCents : 0;
+        const limit = taxYear(yearOf(date)).limits.k401;
+        $('#k-note', root).textContent = [
+          diff ? `${money(Math.abs(diff), { mask: false })} ${diff > 0 ? 'more' : 'less'} than now, after the tax change (an estimate).` : '',
+          next && !once && next.deferralCents * m.periods > limit ? `A full year at this rate is over the ${money(limit, { whole: true, mask: false })} limit, so contributions stop when you reach it.` : '',
+        ].filter(Boolean).join(' ');
+      };
+      root.addEventListener('input', sync);
+      root.addEventListener('click', e => {
+        const u = e.target.closest('[data-unit-pick]')?.dataset.unitPick, o = e.target.closest('[data-once]')?.dataset.once;
+        if (o != null) { once = o === '1'; sync(); }
+        if (u && u !== unit) {
+          const was = NAMES.map(n => f[n].value);
+          const r = readK401(f, unit);
+          const other = seen && seen[unit]?.join() === was.join() ? seen[u] : null;
+          const now = other || (r.error ? ['', '', ''] : [r.values.preTax, r.values.roth, r.values.match].map(v => (u === 'rate' ? text.rate(v / gross) : text.cents(Math.round(v * gross)))));
+          seen = { [unit]: was, [u]: now };
+          unit = u;
+          show(now);
+          sync();
+        }
+      });
+      $('#k-clear', root)?.addEventListener('click', () => {
+        doc.config.incomes = clearK401(doc.config.incomes, date);
+        save(); sheet.close(); toast('401(k) edit removed');
+        window.dispatchEvent(new Event('ledger:render'));
+        onSaved?.();
+      });
+      sync();
+    },
+    onSubmit: form => {
+      const f = form.elements;
+      const err = msg => { $('#k-err', form).textContent = msg; return false; };
+      if (NAMES.every((n, i) => f[n].value === first[i]) && unit === (edit?.unit || 'cents') && once === !!edit?.once) return;
+      const r = readK401(f, unit);
+      if (r.error) return err(r.error);
+      const incomes = setK401(doc.config.incomes, { date, once, unit, ...r.values });
+      const next = payFor(date, incomes, m.periods);
+      if (!(next.takeHomeCents > 0)) return err('That’s more than this paycheck can cover.');
+      doc.config.incomes = incomes;
+      save();
+      toast(once ? `401(k) updated for ${fmtDate(date)} only` : `401(k) updated from ${fmtDate(date)} on`);
+      window.dispatchEvent(new Event('ledger:render'));
+      onSaved?.();
+    },
+  });
+}
+
+/** The form's amounts as an entry's values: cents, or shares of gross. Blank counts as 0. */
+function readK401(f, unit) {
+  const read = v => {
+    const s = v.trim().replace('%', '');
+    if (!s) return 0;
+    const c = parseCents(s);
+    return unit === 'cents' ? c : c / 10000;
+  };
+  const [preTax, roth, match] = [read(f.pretax.value), read(f.roth.value), read(f.match.value)];
+  if (![preTax, roth, match].every(v => Number.isFinite(v) && v >= 0)) return { error: unit === 'cents' ? 'Enter dollar amounts, like 250.00.' : 'Enter percentages, like 6 or 7.5.' };
+  if (unit === 'rate' && preTax + roth > 1 + 1e-9) return { error: 'Before tax and Roth together can’t be more than 100%.' };
+  if (match > preTax + roth + 1e-9) return { error: 'The employer match can’t be more than you put in.' };
+  return { values: { preTax, roth, match } };
 }
 
 // "Where gross pay goes": the pay stub's own lines when you've entered one, otherwise the estimate.
@@ -166,7 +290,7 @@ function rateTiles(pay, taxCents, grossCents) {
 
 function k401Note(pay) {
   const c = pay.pay;
-  if (!(totalDeferralRate(pay.income) > 0)) return '';
+  if (!(pay.deferralCents > 0)) return '';
   const keep = Math.round((1 - c.marginal.total) * 100);
   const keepAfter = Math.round((1 - c.headroom.rateAfter) * 100);
   const roth = pay.rothDeferralCents > 0;
@@ -200,7 +324,7 @@ function stubCard(pay) {
   return `<div class="card">
     <div class="card-h"><h2>Where gross pay goes</h2><span class="small muted">${money(g)} per paycheck</span></div>
     ${stackBar(bar, { tall: true })}
-    <div class="small muted mt8">From your ${esc(fmtDate(s.date, { year: true }))} pay stub · percentages are of gross pay</div>
+    <div class="small muted mt8">From your ${esc(fmtDate(s.date, { year: true }))} pay stub${s.edited ? ', with the 401(k) amounts you set' : ''} · percentages are of gross pay</div>
     ${STUB_SECTIONS.map(section).join('')}
     <div class="legend" style="margin-top:10px;border-top:1px solid var(--hairline);padding-top:6px">${legendRow({ label: 'Take-home (net pay)', cents: s.net, color: 'var(--s1)', total: true }, g)}</div>
     ${employer.length ? `<div class="stub-sec">Paid by your employer · not in your pay</div><div class="legend" style="margin-top:0">${employer.map(l => legendRow({ label: l.label, cents: l.cents, color: stubColor(l), noPct: true }, g)).join('')}</div>` : ''}
@@ -321,6 +445,7 @@ export const planActions = {
   'pick-paycheck': el => { picked = el.dataset.date; return 'render'; },
   'open-paycheck': el => { picked = el.dataset.date; ui.tab = 'plan'; saveUi(); return 'render'; },
   'paycheck-history': (el, m) => openPaycheckHistory(m),
+  'edit-k401': (el, m) => openK401Sheet(m, el.dataset.date),
   'toggle-sent': (el, m) => {
     const { date, bucket, state } = el.dataset;
     if (state === 'partial') { openPartialSheet(m, date, bucket, Number(el.dataset.left)); return; }
