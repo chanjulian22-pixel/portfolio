@@ -72,6 +72,33 @@ export function stubTotals(stub) {
 }
 
 /**
+ * A stub's totals with different 401(k) amounts put in, so its lines still add up to `netCents`, the
+ * take-home that goes with them. Your other lines are untouched; what the change does to your taxes is
+ * one line of its own (an estimate, negative when they go down).
+ * @param {ReturnType<typeof stubTotals>} totals a stub that has 401(k) lines
+ * @param {{preTax: number, roth: number, match: number}} k
+ */
+export function stubWithK401(totals, k, netCents) {
+  const now = totals.k401;
+  if (k.preTax === now.preTax && k.roth === now.roth && k.match === now.match) return totals;
+  const want = [['pretax', 'pretax', k.preTax, '401(k) before tax'], ['roth', 'aftertax', k.roth, 'Roth 401(k)'], ['match', 'employer', k.match, '401(k) match']];
+  const lines = totals.lines.filter(l => !l.k401);
+  for (const [tag, group, cents, name] of want) {
+    const at = totals.lines.findIndex(l => l.k401 === tag);
+    // Keep each line where the stub had it (counting only lines kept so far).
+    const pos = at < 0 ? lines.length : lines.filter(l => totals.lines.indexOf(l) >= 0 && totals.lines.indexOf(l) < at).length;
+    if (cents > 0) lines.splice(pos, 0, { label: at < 0 ? name : totals.lines[at].label, cents, group, k401: tag });
+  }
+  const preTax = totals.preTax - now.preTax + k.preTax, afterTax = totals.afterTax - now.roth + k.roth;
+  const taxes = totals.gross - preTax - afterTax - netCents;
+  if (taxes !== totals.taxes) lines.push({ label: 'Tax change from your 401(k) edit', cents: taxes - totals.taxes, group: 'tax' });
+  return {
+    ...totals, lines, taxes, preTax, afterTax, deductions: preTax + afterTax, net: netCents,
+    employer: totals.employer - now.match + k.match, k401: { preTax: k.preTax, roth: k.roth, match: k.match }, edited: true,
+  };
+}
+
+/**
  * An income's per-paycheck extras as annual amounts for the tax engine. The older single field
  * `otherPreTaxDeductionsCents` (already annual) is added to the before-tax total.
  */

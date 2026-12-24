@@ -4,7 +4,8 @@ import { computePay } from './tax.js';
 import { taxYear } from './taxdata.js';
 import { addDays, yearOf } from './dates.js';
 import { applyRate, sum } from './money.js';
-import { incomeExtras, stubTotals } from './paystub.js';
+import { incomeExtras, stubTotals, stubWithK401 } from './paystub.js';
+import { k401On, k401Amounts } from './k401.js';
 
 export class AllocationError extends Error {
   constructor(message, detail) { super(message); this.name = 'AllocationError'; this.detail = detail; }
@@ -29,12 +30,15 @@ export function incomeOn(date, incomes) {
  * Take-home comes from, in order: the pay stub's line items (`income.stub`), the take-home you typed
  * from a stub (`actualTakeHomeCents`), or the estimate — which counts the income's extra pay and
  * benefit deductions. A stub's 401(k) and match lines also replace the estimated 401(k) amounts.
+ *
+ * 401(k) amounts you set yourself (`income.k401`, see k401.js) win over both. Take-home then moves by
+ * what the change costs after tax: the stub's net (or the typed one) plus the estimated difference.
  */
 export function payFor(date, incomes, payPeriodsPerYear = 24) {
   const income = incomeOn(date, incomes);
   if (!income || !(income.annualGrossCents > 0)) return null;
   const extras = incomeExtras(income, payPeriodsPerYear);
-  const pay = computePay({
+  const taxInputs = {
     annualGrossCents: income.annualGrossCents,
     otherEarningsCents: extras.otherEarningsCents,
     deferralRate: income.deferralRate || 0,
@@ -43,25 +47,43 @@ export function payFor(date, incomes, payPeriodsPerYear = 24) {
     afterTaxDeductionsCents: extras.afterTaxCents,
     year: yearOf(date),
     payPeriodsPerYear,
-  });
+  };
+  const own = computePay(taxInputs); // with the salary's own percentages
   const stub = stubTotals(income.stub);
   const typed = Number.isInteger(income.actualTakeHomeCents) && income.actualTakeHomeCents > 0;
-  const grossPP = pay.perPaycheck.gross;
+  const grossPP = own.perPaycheck.gross;
   const stub401 = stub && (stub.k401.preTax > 0 || stub.k401.roth > 0);
-  const preTaxDeferralCents = stub401 ? stub.k401.preTax : pay.perPaycheck.deferral;
-  const rothDeferralCents = stub401 ? stub.k401.roth : pay.perPaycheck.rothDeferral;
-  const deferralCents = preTaxDeferralCents + rothDeferralCents;
+  let preTaxDeferralCents = stub401 ? stub.k401.preTax : own.perPaycheck.deferral;
+  let rothDeferralCents = stub401 ? stub.k401.roth : own.perPaycheck.rothDeferral;
   // Employer match is per pay period: min(what you deferred, pre-tax and Roth, matchRate × this period's gross).
-  const matchCents = stub && stub.k401.match > 0 ? stub.k401.match : Math.min(deferralCents, applyRate(grossPP, income.matchRate || 0));
+  let matchCents = stub && stub.k401.match > 0 ? stub.k401.match : Math.min(preTaxDeferralCents + rothDeferralCents, applyRate(grossPP, income.matchRate || 0));
+  const real = stub && stub.net > 0 ? stub.net : typed ? income.actualTakeHomeCents : null;
+  let pay = own, takeHomeCents = real ?? own.perPaycheck.takeHome, shownStub = stub;
+
+  const k401Edit = k401On(income, date);
+  if (k401Edit) {
+    const k = k401Amounts(k401Edit, stub ? stub.gross : grossPP);
+    const at = (preTaxCents, rothCents) => computePay({ ...taxInputs, k401PerPaycheck: { preTaxCents, rothCents } });
+    pay = at(k.preTax, k.roth);
+    takeHomeCents = real == null
+      ? pay.perPaycheck.takeHome
+      : real + pay.perPaycheck.takeHome - at(preTaxDeferralCents, rothDeferralCents).perPaycheck.takeHome;
+    shownStub = stub401 ? stubWithK401(stub, k, takeHomeCents) : null;
+    preTaxDeferralCents = k.preTax;
+    rothDeferralCents = k.roth;
+    matchCents = k.match;
+  }
   return {
     income,
     pay,
     extras,
-    stub,
-    takeHomeCents: stub && stub.net > 0 ? stub.net : typed ? income.actualTakeHomeCents : pay.perPaycheck.takeHome,
+    stub: shownStub,
+    takeHomeCents,
     estimatedTakeHomeCents: pay.perPaycheck.takeHome,
-    source: (stub && stub.net > 0) || typed ? 'stub' : 'estimate',
-    deferralCents,
+    source: real != null ? 'stub' : 'estimate',
+    grossCents: stub ? stub.gross : grossPP,
+    k401Edit,
+    deferralCents: preTaxDeferralCents + rothDeferralCents,
     preTaxDeferralCents,
     rothDeferralCents,
     matchCents,

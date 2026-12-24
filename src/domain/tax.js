@@ -53,20 +53,23 @@ function marginalAt(w2WagesCents, t) {
  * @param {number} [p.otherEarningsCents] annual taxable pay on top of salary (an allowance, a stipend)
  * @param {number} [p.deferralRate] pre-tax 401(k) election, e.g. 0.10
  * @param {number} [p.rothDeferralRate] Roth 401(k) election, e.g. 0.05 (after tax; shares the 401(k) limit)
+ * @param {{preTaxCents: number, rothCents: number}} [p.k401PerPaycheck] exact 401(k) amounts per paycheck, in place of
+ *   the two rates. Not capped here: one large paycheck isn't over the annual limit, and withholding is figured as if
+ *   every paycheck were like it, which is how payroll does it.
  * @param {number} [p.otherPreTaxDeductionsCents] annual medical/dental/vision/transit (Section 125/132: reduce FICA and income tax)
  * @param {number} [p.afterTaxDeductionsCents] annual deductions taken after tax (disability insurance and the like)
  * @param {number} p.year tax year
  * @param {number} [p.payPeriodsPerYear]
  */
-export function computePay({ annualGrossCents, otherEarningsCents = 0, deferralRate = 0, rothDeferralRate = 0, otherPreTaxDeductionsCents = 0, afterTaxDeductionsCents = 0, year, payPeriodsPerYear = 24 }) {
+export function computePay({ annualGrossCents, otherEarningsCents = 0, deferralRate = 0, rothDeferralRate = 0, k401PerPaycheck = null, otherPreTaxDeductionsCents = 0, afterTaxDeductionsCents = 0, year, payPeriodsPerYear = 24 }) {
   const t = taxYear(year);
   const pfl = nyPfl(year);
   const otherEarnings = Math.max(0, otherEarningsCents);
   const gross = annualGrossCents + otherEarnings;
   const afterTax = Math.max(0, afterTaxDeductionsCents);
-  const deferral = Math.min(applyRate(gross, deferralRate), t.limits.k401);
+  const deferral = k401PerPaycheck ? k401PerPaycheck.preTaxCents * payPeriodsPerYear : Math.min(applyRate(gross, deferralRate), t.limits.k401);
   // If both elections together pass the limit, the pre-tax part is kept whole and the Roth part is cut.
-  const rothDeferral = Math.min(applyRate(gross, rothDeferralRate), t.limits.k401 - deferral);
+  const rothDeferral = k401PerPaycheck ? k401PerPaycheck.rothCents * payPeriodsPerYear : Math.min(applyRate(gross, rothDeferralRate), t.limits.k401 - deferral);
   const otherPreTax = otherPreTaxDeductionsCents;
 
   const ficaWages = gross - otherPreTax;
