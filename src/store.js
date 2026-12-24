@@ -3,6 +3,7 @@
 import { parseCents } from './domain/money.js';
 import { cleanEarnings, cleanDeductions, cleanStub } from './domain/paystub.js';
 import { cleanK401 } from './domain/k401.js';
+import { cleanTakeHome } from './domain/takehome.js';
 import { cleanMoves } from './domain/moves.js';
 import { DEMO, demoDoc } from './demo.js';
 
@@ -172,9 +173,9 @@ export function exportJSON() {
 
 /** An income with its optional pay-stub lists and 401(k) edits checked (bad rows dropped, empty lists left out). */
 function cleanIncome(i) {
-  const { earnings, deductions, stub, k401, ...rest } = i;
-  const e = cleanEarnings(earnings), d = cleanDeductions(deductions), st = cleanStub(stub), k = cleanK401(k401);
-  return { ...rest, ...(e.length ? { earnings: e } : {}), ...(d.length ? { deductions: d } : {}), ...(st ? { stub: st } : {}), ...(k.length ? { k401: k } : {}) };
+  const { earnings, deductions, stub, k401, takeHome, ...rest } = i;
+  const e = cleanEarnings(earnings), d = cleanDeductions(deductions), st = cleanStub(stub), k = cleanK401(k401), th = cleanTakeHome(takeHome);
+  return { ...rest, ...(e.length ? { earnings: e } : {}), ...(d.length ? { deductions: d } : {}), ...(st ? { stub: st } : {}), ...(k.length ? { k401: k } : {}), ...(th.length ? { takeHome: th } : {}) };
 }
 
 /**
