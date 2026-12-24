@@ -3,6 +3,7 @@
 import { parseCents } from './domain/money.js';
 import { cleanEarnings, cleanDeductions, cleanStub } from './domain/paystub.js';
 import { cleanK401 } from './domain/k401.js';
+import { cleanMoves } from './domain/moves.js';
 import { DEMO, demoDoc } from './demo.js';
 
 const KEY = 'ledger.v2';
@@ -30,6 +31,7 @@ export function defaultConfig() {
     sweeps: [],
     events: [],
     budgetOverrides: {},
+    moves: [],
     todos: [],
   };
 }
@@ -86,6 +88,7 @@ export function sanitizeDoc(d) {
     sweeps: Array.isArray(c.sweeps) ? c.sweeps.filter(s => s && s.watch && s.to) : [],
     events: Array.isArray(c.events) ? c.events.filter(e => e && isoOk(e.date)) : [],
     budgetOverrides: c.budgetOverrides && typeof c.budgetOverrides === 'object' ? Object.fromEntries(Object.entries(c.budgetOverrides).filter(([k, v]) => /^\d{4}-\d{2}$/.test(k) && isInt(v))) : {},
+    moves: cleanMoves(c.moves),
     todos: Array.isArray(c.todos) ? c.todos.filter(t => t && t.id && t.text) : [],
     ...(isInt(c.investGoalCents) && c.investGoalCents > 0 ? { investGoalCents: c.investGoalCents } : {}),
   };

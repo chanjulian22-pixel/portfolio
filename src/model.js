@@ -5,6 +5,7 @@ import { bucketBalances, netWorth, ytdAll, runwayMonths, loanBalance } from './d
 import { project } from './domain/projection.js';
 import { payFor, phaseOn, allocatePaycheck, validatePhases, isAsset, bucketCap, plannedFor, totalDeferralRate, AllocationError } from './domain/allocation.js';
 import { monthlyBudget, monthSummary } from './domain/spending.js';
+import { movesOn } from './domain/moves.js';
 import { nextPayday, paydaysBetween, paydaysInMonth, addDays, addMonths, monthKey, yearOf, parts, daysBetween } from './domain/dates.js';
 import { taxYear } from './domain/taxdata.js';
 import { todayISO } from './ui.js';
@@ -92,12 +93,13 @@ export function buildModel(today) {
     const pay = payFor(pd.date, config.incomes, periods);
     const { phase, extended } = phaseOn(pd.date, config.phases);
     const sent = sentFor(pd.date);
-    const base = { ...pd, pay, phase, extended, done: sent.done };
+    const moved = movesOn(config.moves, pd.date);
+    const base = { ...pd, pay, phase, extended, done: sent.done, moved };
     if (!pay) return base;
     const asOf = addDays(pd.date, -1);
     try {
       const r = allocatePaycheck({
-        takeHomeCents: pay.takeHomeCents, index: pd.index, date: pd.date, buckets, phase, sweeps: config.sweeps,
+        takeHomeCents: pay.takeHomeCents, index: pd.index, date: pd.date, buckets, phase, sweeps: config.sweeps, moved,
         balances: centsOf(ledgerAt(asOf, { excludePaycheck: pd.date })),
         ytd: ytdAll({ config, contributions: doc.contributions.filter(c => c.paycheck !== pd.date), asOf }),
       });
@@ -139,7 +141,7 @@ export function buildModel(today) {
     const months = Math.max(2, Math.ceil(daysBetween(today, pd.date) / 30) + 1);
     const proj = projection(Math.max(24, months));
     const pc = proj?.paychecks.find(p => p.date === pd.date);
-    if (pc) return { ...base, lines: withState(pd, pc.lines, sent), notices: pc.notices, refill: pc.refill, deferralCents: pc.deferralCents, matchCents: pc.matchCents };
+    if (pc) return { ...base, lines: withState(pd, pc.lines, sent), notices: pc.notices, refill: pc.refill, moved: pc.moved, deferralCents: pc.deferralCents, matchCents: pc.matchCents };
     const failed = proj?.errors.find(e => e.date === pd.date);
     return failed ? { ...base, error: failed.message } : base;
   };
@@ -156,6 +158,9 @@ export function buildModel(today) {
     }
     return project({ config: alt, startDate: today, endDate: addMonths(today, months), balances: centsOf(balances), ytd, sentAhead, catchUp, includeStart: true });
   };
+
+  /** The forecast with a changed config, e.g. to show what a change does before it's saved. */
+  const tryConfig = (alt, months) => project({ config: alt, startDate: today, endDate: addMonths(today, months), balances: centsOf(balances), ytd, sentAhead, catchUp, includeStart: true });
 
   /** The forecast with every stock bucket growing at `rate` a year (cash buckets keep their own rate). */
   const atReturn = (rate, months) => {
@@ -222,9 +227,11 @@ export function buildModel(today) {
   return {
     catalog, cards, cardPrefs: doc.cardPrefs || {},
     today, config, buckets, bucketById, periods, accountValues, balances, nw, ytd, phaseErrors,
-    hasIncome, hasData, projection, planFor, next, upcoming, recentPaydays, pastPaydays, unsent, catchUp, whatIf, atReturn, burn, runway, goals, liveTickers,
+    hasIncome, hasData, projection, planFor, next, upcoming, recentPaydays, pastPaydays, unsent, catchUp, whatIf, tryConfig, atReturn, burn, runway, goals, liveTickers,
     quoteTime: latestQuoteTime(liveTickers),
     monthBudget: month => monthlyBudget(config, month),
+    /** What the plan sends a bucket in a month, counting money moved between months. */
+    monthPlanned: (cfg, id, month) => { const { y, m } = parts(month + '-01'); return paydaysInMonth(y, m).reduce((a, p) => a + Math.max(0, plannedFor(phaseOn(p.date, cfg.phases).phase, id, p.index) + (movesOn(cfg.moves, p.date)?.shift[id] || 0)), 0); },
     monthSummary: month => monthSummary(doc.transactions, month),
     ledgerAt,
     loans: doc.loans.map(l => ({ ...l, balance: loanBalance(l, doc.transactions) })),
