@@ -6,6 +6,7 @@ import { allocatePaycheck, payFor, phaseOn, bucketCap, isAsset, AllocationError 
 import { paydaysInMonth, parts, iso, daysInMonth, yearOf } from './dates.js';
 import { taxYear } from './taxdata.js';
 import { settleResidual } from './paychecks.js';
+import { movesOn } from './moves.js';
 
 const monthlyRate = r => (r > 0 ? Math.pow(1 + r, 1 / 12) - 1 : 0);
 
@@ -110,11 +111,12 @@ export function project({ config, startDate, endDate, balances, ytd = {}, sentAh
       const { phase, extended } = phaseOn(p.date, config.phases || []);
       const ahead = sentAhead[p.date];
       const less = obj => Object.fromEntries(Object.entries(obj).map(([id, v]) => [id, Math.max(0, v - (ahead[id] || 0))]));
+      const moved = movesOn(config.moves, p.date);
       let result;
       try {
         result = allocatePaycheck({
           takeHomeCents: pay.takeHomeCents, index: p.index, date: p.date, buckets, phase, sweeps: config.sweeps,
-          balances: ahead ? less(bal) : bal, ytd: ahead ? less(ytdNow) : ytdNow, targetOverrides, extra: owed,
+          balances: ahead ? less(bal) : bal, ytd: ahead ? less(ytdNow) : ytdNow, targetOverrides, extra: owed, moved,
           redirect: (() => { const r = refills.find(x => x.left > 0 && p.date >= x.from); return r ? { to: r.e.bucket, maxCents: r.left, eventId: r.e.id } : null; })(),
         });
         for (const r of refills) if (r.left > 0 && p.date >= r.from) { const got = result.lines.find(l => l.bucketId === r.e.bucket)?.redirectCents || 0; r.left -= got; if (got) result.refill = r.e; break; }
@@ -146,7 +148,7 @@ export function project({ config, startDate, endDate, balances, ytd = {}, sentAh
       }
       paychecks.push({
         date: p.date, index: p.index, takeHomeCents: pay.takeHomeCents, source: pay.source,
-        phaseId: phase?.id || null, extended, lines, notices: result.notices, refill: result.refill || null,
+        phaseId: phase?.id || null, extended, lines, notices: result.notices, refill: result.refill || null, moved,
         deferralCents: deferral, matchCents: match, missedMatchCents: pay.matchCents - match,
       });
       checkMilestones(p.date);

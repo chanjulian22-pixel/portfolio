@@ -1,6 +1,7 @@
 // Spending: categories, the monthly budget (derived from the paycheck plan), and month summaries.
 import { paydaysInMonth, parts, daysInMonth, monthKey } from './dates.js';
 import { phaseOn, plannedFor } from './allocation.js';
+import { movedInMonth } from './moves.js';
 
 export const CATEGORIES = [
   { id: 'food', label: 'Food & drink', emoji: '🍔' },
@@ -53,7 +54,10 @@ export function suggestCategory(item, cents, transactions = []) {
   return categorize(item, cents);
 }
 
-/** Spending budget for a month: what the plan sends to spending buckets that month, unless overridden. */
+/**
+ * Spending budget for a month: what the plan sends to spending buckets that month, plus or minus what
+ * you moved between months (`movedCents`), unless overridden.
+ */
 export function monthlyBudget(config, month) {
   const override = config.budgetOverrides?.[month];
   if (Number.isInteger(override)) return { cents: override, source: 'override' };
@@ -66,7 +70,8 @@ export function monthlyBudget(config, month) {
     any = true;
     for (const id of spendIds) cents += plannedFor(phase, id, p.index);
   }
-  return { cents, source: any ? 'plan' : 'none' };
+  const movedCents = spendIds.reduce((a, id) => a + movedInMonth(config.moves, id, month), 0);
+  return { cents: Math.max(0, cents + movedCents), source: any ? 'plan' : 'none', ...(movedCents ? { movedCents } : {}) };
 }
 
 /**

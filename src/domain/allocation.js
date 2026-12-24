@@ -152,8 +152,10 @@ export function plannedFor(phase, bucketId, index) {
  * @param {Record<string, number>} [p.targetOverrides] e.g. a target raised by a future event
  * @param {{to: string, maxCents: number}} [p.redirect] send up to maxCents of what the residual would
  *   get to another bucket instead (paying for a big expense out of paychecks)
+ * @param {{shift: Record<string, number>, heldCents: number}} [p.moved] money moved between months
+ *   (see moves.js): changes to the planned amounts, and the cash that stays in checking to match
  */
-export function allocatePaycheck({ takeHomeCents, index, date, buckets, phase, sweeps = [], balances = {}, ytd = {}, targetOverrides = {}, extra = {}, redirect = null }) {
+export function allocatePaycheck({ takeHomeCents, index, date, buckets, phase, sweeps = [], balances = {}, ytd = {}, targetOverrides = {}, extra = {}, redirect = null, moved = null }) {
   const allocatable = buckets.filter(isAllocatable);
   const residuals = allocatable.filter(b => b.isResidual);
   if (residuals.length !== 1) throw new AllocationError('Exactly one bucket must receive the residual.', { residuals: residuals.map(b => b.id) });
@@ -193,12 +195,13 @@ export function allocatePaycheck({ takeHomeCents, index, date, buckets, phase, s
   const planned = {};
   for (const b of allocatable) {
     if (b === residual) continue;
-    planned[b.id] = plannedFor(phase, b.id, index);
+    planned[b.id] = Math.max(0, plannedFor(phase, b.id, index) + (moved?.shift[b.id] || 0));
     place(b.id, planned[b.id] + (extra[b.id] || 0)); // `extra`: catch-up owed from an earlier paycheck
   }
 
   const committed = sum(allocatable.filter(b => b !== residual).map(b => amounts[b.id]));
-  const residualCents = takeHomeCents - committed;
+  const heldCents = moved?.heldCents || 0;
+  const residualCents = takeHomeCents - heldCents - committed;
   if (residualCents < 0) {
     throw new AllocationError(
       `Targets add up to more than this paycheck by ${((-residualCents) / 100).toFixed(2)}.`,
@@ -219,9 +222,10 @@ export function allocatePaycheck({ takeHomeCents, index, date, buckets, phase, s
     plannedCents: b === residual ? null : planned[b.id],
     catchUpCents: b === residual ? 0 : extra[b.id] || 0,
     redirectCents: b === residual ? (redirected ? -redirected : 0) : redirect && b.id === redirect.to ? redirected : 0,
+    movedCents: moved?.shift[b.id] || 0,
     residual: b === residual,
   }));
   const total = sum(lines.map(l => l.cents));
-  if (total !== takeHomeCents) throw new AllocationError('Allocation does not balance.', { total, takeHomeCents });
-  return { lines, residualBucketId: residual.id, residualCents, totalCents: total, notices };
+  if (total + heldCents !== takeHomeCents) throw new AllocationError('Allocation does not balance.', { total, takeHomeCents });
+  return { lines, residualBucketId: residual.id, residualCents, heldCents, totalCents: total, notices };
 }
