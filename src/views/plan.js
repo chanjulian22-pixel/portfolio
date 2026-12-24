@@ -1,12 +1,14 @@
-import { doc, ui, saveUi, save } from '../store.js';
+import { doc, ui, saveUi, save, newId } from '../store.js';
 import { stackBar, meter } from '../charts.js';
-import { money, pct, fmtDate, relDays, esc, ICON, openSheet, toast, $ } from '../ui.js';
-import { daysBetween, yearOf, addDays } from '../domain/dates.js';
+import { money, pct, fmtDate, fmtMonth, relDays, esc, ICON, openSheet, toast, $ } from '../ui.js';
+import { daysBetween, yearOf, addDays, addMonths, monthKey } from '../domain/dates.js';
 import { taxYear } from '../domain/taxdata.js';
 import { parseCents } from '../domain/money.js';
 import { openLines } from '../domain/paychecks.js';
-import { payFor } from '../domain/allocation.js';
+import { payFor, isAllocatable } from '../domain/allocation.js';
 import { setK401, clearK401 } from '../domain/k401.js';
+import { movable, planMove, addMove, removeMove } from '../domain/moves.js';
+import { monthlyBudget } from '../domain/spending.js';
 import { bucketColor, notice, statusPill } from './common.js';
 import { liveAccountFor, openBuySheet, removeContribution, addSent } from './invest.js';
 import { model } from '../model.js';
@@ -52,12 +54,14 @@ export function planView(m) {
 
   if (!pay) return { title: 'Plan', html: html + notice({ text: 'No salary covers this date.' }), after };
 
-  const lines = (plan.lines || []).filter(l => l.cents > 0 || (l.plannedCents || 0) > 0 || l.sentCents > 0);
+  const lines = (plan.lines || []).filter(l => l.cents > 0 || (l.plannedCents || 0) > 0 || l.sentCents > 0 || l.movedCents);
+  const moves = plan.moved?.parts || [];
   const bucket = id => m.bucketById[id];
   const toSend = lines.filter(l => l.cents > 0 || l.sentCents > 0);
   const sentCount = toSend.filter(isDone).length;
   const open = openLines(lines);
   const assigned = (plan.lines || []).reduce((a, l) => a + (l.residual ? l.cents : Math.max(l.cents, l.sentCents || 0)), 0);
+  const heldCents = plan.moved?.heldCents || 0; // stays in checking for another month (negative: comes back from it)
   const sentTotal = lines.reduce((a, l) => a + (l.sentCents || 0), 0);
 
   html += `<div class="card">
@@ -91,6 +95,7 @@ export function planView(m) {
             ${esc(b.label)}<small>${esc(sub)}</small>
             ${notes.map(n => `<small style="color:var(--ink-2)">↳ ${n.reason === 'limit' ? 'Maxed for the year' : `At its ${money(n.capCents, { whole: true })} target`} — ${money(n.cents)} to ${esc(bucket(n.to)?.label)}</small>`).join('')}
             ${inbound.map(n => `<small style="color:var(--ink-2)">↳ includes ${money(n.cents)} from ${esc(bucket(n.bucketId)?.label)}</small>`).join('')}
+            ${moves.filter(x => x.bucketId === l.bucketId).map(x => `<small style="color:var(--ink-2)">↳ ${x.cents > 0 ? `${money(x.cents)} moved to ${esc(fmtMonth(x.to, { year: false }))}` : `${money(-x.cents)} from ${esc(fmtMonth(x.from, { year: false }))}`}</small>`).join('')}
             ${l.catchUpCents ? `<small style="color:var(--ink-2)">↳ includes ${money(l.catchUpCents)} catch-up — an earlier paycheck this month was raised after it was sent</small>` : ''}
             ${l.state === 'catchup' ? `<small style="color:var(--ink-2)">↳ ${money(l.leftCents)} short of the plan — your next paycheck makes it up</small>` : ''}
             ${l.redirectCents > 0 ? `<small style="color:var(--ink-2)">↳ this paycheck’s share of ${esc(plan.refill?.label || 'a big expense')}, in place of investing</small>` : ''}
@@ -101,9 +106,9 @@ export function planView(m) {
           <span class="val">${money(l.cents)}${diff ? `<small>${esc(diff)}</small>` : ''}</span>
           ${l.cents > 0 || sent > 0 ? `<button class="tick${isDone(l) ? ' on' : l.state === 'partial' ? ' part' : ''}" data-action="toggle-sent" data-date="${sel.date}" data-bucket="${esc(b.id)}" data-state="${l.state}" data-left="${l.leftCents}" aria-label="${isDone(l) ? `${esc(b.label)} sent — tap to undo` : l.state === 'partial' ? `${esc(b.label)} partly sent` : `Mark ${esc(b.label)} as sent`}">${ICON.check}</button>` : '<span style="width:30px"></span>'}
         </div>`;
-      }).join('')}</div>
+      }).join('')}${moves.map(heldRow).join('')}</div>
       <div class="between mt12">
-        ${assigned === pay.takeHomeCents ? statusPill('good', `All ${money(pay.takeHomeCents)} assigned`) : statusPill('bad', `Off by ${money(Math.abs(pay.takeHomeCents - assigned))}`)}
+        ${assigned + heldCents === pay.takeHomeCents ? statusPill('good', `All ${money(pay.takeHomeCents)} assigned`) : statusPill('bad', `Off by ${money(Math.abs(pay.takeHomeCents - assigned - heldCents))}`)}
         ${open.length ? `<button class="btn small" data-action="send-all" data-date="${sel.date}" data-index="${sel.index}">Mark ${open.length === toSend.length ? 'all' : 'the rest'} sent</button>` : ''}
       </div>
     </div>`;
@@ -117,11 +122,126 @@ export function planView(m) {
       <div class="card-h"><h2>${esc(plan.phase.label)}</h2><button class="link" data-action="edit-phases">Edit plan${ICON.chevR}</button></div>
       <div class="small ink2">${esc(fmtDate(plan.phase.startDate, { year: true }))} – ${esc(fmtDate(plan.phase.endDate, { year: true }))}</div>
       ${plan.phase.note ? `<p class="note mt8" style="margin-bottom:0">${esc(plan.phase.note)}</p>` : ''}
+      <button class="btn block mt12" data-action="move-money" data-month="${monthKey(sel.date)}">Move money between months</button>
     </div>`;
   } else {
     html += `<button class="btn block" data-action="edit-phases">Edit plan</button>`;
   }
   return { title: 'Plan', html, after };
+}
+
+/** The part of a paycheck that stays in checking for another month, or comes back out of it. */
+function heldRow(x) {
+  const month = k => esc(fmtMonth(k, { year: false }));
+  const early = x.to < x.from; // used before the month it comes from
+  const [label, sub] = x.cents > 0
+    ? (early ? ['Back into checking', `pays back what ${month(x.to)} used`] : ['Stays in checking', `set aside for ${month(x.to)}`])
+    : (early ? ['Out of checking', `until ${month(x.from)} pays it back`] : ['Out of checking', `set aside in ${month(x.from)}`]);
+  return `<div class="legend-row"><span class="sw" style="background:var(--muted)"></span><span class="lbl">${label}<small>${sub}</small></span><span class="val">${money(x.cents, { sign: x.cents < 0 })}</span><span style="width:30px"></span></div>`;
+}
+
+const thisYear = (k, m) => fmtMonth(k, { year: k.slice(0, 4) !== m.today.slice(0, 4) });
+
+/**
+ * Move part of a bucket's money from one month to another. It stays in checking in between, so the
+ * bucket that gets the rest is the same in both months.
+ */
+export function openMoveSheet(m, { bucketId, cents, from, to, onSaved } = {}) {
+  const now = monthKey(m.today);
+  const shift = (k, n) => addMonths(k + '-01', n).slice(0, 7);
+  const list = m.buckets.filter(b => isAllocatable(b) && !b.isResidual).sort((a, b) => (b.isSpending ? 1 : 0) - (a.isSpending ? 1 : 0));
+  const rest = m.buckets.find(b => b.isResidual);
+  if (!list.length) return;
+  const start = from && from >= now ? from : now;
+  const fromMonths = Array.from({ length: 13 }, (_, k) => shift(now, k));
+  if (!fromMonths.includes(start)) fromMonths.push(start);
+  const active = (doc.config.moves || []).filter(x => x.from >= now || x.to >= now);
+  const opts = (months, on) => months.map(k => `<option value="${k}"${k === on ? ' selected' : ''}>${esc(thisYear(k, m))}</option>`).join('');
+  const label = id => m.bucketById[id]?.label || 'A deleted bucket';
+  openSheet({
+    title: 'Move money', submitLabel: 'Move',
+    body: `
+      <p class="note" style="margin:4px 4px 14px">Take some of one month’s money and use it in another. It waits in checking, so ${esc(rest?.label || 'investing')} doesn’t change.</p>
+      <label class="field"><span>What</span><select name="bucket">${list.map(b => `<option value="${esc(b.id)}"${b.id === bucketId ? ' selected' : ''}>${esc(b.label)}</option>`).join('')}</select></label>
+      <label class="field"><span>Amount ($)</span><input name="amount" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${cents ? (cents / 100).toFixed(2) : ''}"></label>
+      <div class="grid2">
+        <label class="field"><span>Take it from</span><select name="from">${opts(fromMonths, start)}</select></label>
+        <label class="field"><span>Use it in</span><select name="to"></select></label>
+      </div>
+      <div class="card" style="padding:14px 16px" id="mv-card"></div>
+      <p class="err" id="mv-err"></p>
+      ${active.length ? `<div class="group-h">Already moved</div><div class="card flush"><div class="rows plain" style="margin:0">${active.map(x => `<div class="row"><span class="row-main"><span class="row-title" style="display:block">${money(x.cents, { mask: false })} · ${esc(label(x.bucketId))}</span><span class="row-sub" style="display:block">${esc(thisYear(x.from, m))} → ${esc(thisYear(x.to, m))}</span></span><button type="button" class="btn small" data-undo="${esc(x.id)}">Undo</button></div>`).join('')}</div></div>` : ''}`,
+    onMount: (root, sheet) => {
+      const f = sheet.form.elements;
+      const sync = () => {
+        // Spending money can cover a month that's over (you already used it); other buckets can't be sent to anymore.
+        const back = m.bucketById[f.bucket.value]?.isSpending ? 3 : 0;
+        const months = Array.from({ length: 13 + back }, (_, k) => shift(now, k - back)).filter(k => k !== f.from.value);
+        const want = f.to.value || to || shift(f.from.value, 1);
+        f.to.innerHTML = opts(months, months.includes(want) ? want : months.find(k => k > f.from.value) || months[months.length - 1]);
+        $('#mv-card', root).innerHTML = movePreview(m, readMove(m, f), rest);
+      };
+      root.addEventListener('input', sync);
+      root.addEventListener('change', sync);
+      root.addEventListener('click', e => {
+        const id = e.target.closest('[data-undo]')?.dataset.undo;
+        if (!id) return;
+        doc.config = removeMove(doc.config, id);
+        save(); sheet.close(); toast('Moved back');
+        window.dispatchEvent(new Event('ledger:render'));
+      });
+      sync();
+    },
+    onSubmit: form => {
+      const r = readMove(m, form.elements);
+      if (r.error) { $('#mv-err', form).textContent = r.error; return false; }
+      doc.config = addMove(doc.config, r.move);
+      save();
+      toast(`Moved ${money(r.move.cents)} from ${fmtMonth(r.move.from, { year: false })} to ${fmtMonth(r.move.to, { year: false })}`);
+      window.dispatchEvent(new Event('ledger:render'));
+      onSaved?.(r.move);
+    },
+  });
+}
+
+/** The form as a move, or what's wrong with it (`blank`: nothing typed yet). */
+function readMove(m, f) {
+  const b = m.bucketById[f.bucket.value], from = f.from.value, to = f.to.value;
+  const cents = parseCents(f.amount.value || '');
+  const when = { today: m.today, sent: doc.contributions.filter(c => c.paycheck && c.bucketId === b.id).map(c => c.paycheck) };
+  const max = movable(doc.config, b.id, from, when);
+  const ctx = { bucket: b, from, to, max };
+  if (!f.amount.value.trim()) return { ...ctx, blank: true, error: 'Enter an amount.' };
+  if (!Number.isFinite(cents) || cents <= 0) return { ...ctx, error: 'Enter a dollar amount.' };
+  if (cents > max) return { ...ctx, error: max > 0 ? `${fmtMonth(from)} only has ${money(max, { mask: false })} of ${b.label} to move.` : `${fmtMonth(from)} has no ${b.label} left to move.` };
+  const move = planMove(doc.config, { id: newId('m'), bucketId: b.id, cents, from, to }, when);
+  if (!b.isSpending && !move.give.length) return { ...ctx, error: `${fmtMonth(to)}’s ${b.label} has already been sent.` };
+  return { ...ctx, move };
+}
+
+/** What a move changes: the bucket in both months, and what the rest-of-it bucket gets (nothing, normally). */
+function movePreview(m, r, rest) {
+  const name = k => esc(fmtMonth(k, { year: false }));
+  if (r.blank) return `<div class="small muted">${name(r.from)} has ${money(r.max, { mask: false })} of ${esc(r.bucket.label)} you can move.</div>`;
+  if (r.error) return `<div class="small bad">${esc(r.error)}</div>`;
+  const { move, bucket } = r;
+  const alt = addMove(doc.config, move);
+  const months = [move.from, move.to].sort();
+  const dollars = c => money(c, { mask: false });
+  const amount = (config, k) => bucket.isSpending ? monthlyBudget(config, k).cents
+    : m.monthPlanned(config, bucket.id, k);
+  const row = (what, a, b) => `<div class="between" style="padding:3px 0"><span class="small muted">${what}</span><strong class="num" style="white-space:nowrap">${a === b ? `${dollars(b)} · same` : `${dollars(a)} → ${dollars(b)}`}</strong></div>`;
+  const span = Math.max(24, (Number(months[1].slice(0, 4)) - yearOf(m.today)) * 12 + 13);
+  const gets = (proj, k) => (proj?.paychecks || []).filter(p => monthKey(p.date) === k).reduce((a, p) => a + (p.lines.find(l => l.bucketId === rest?.id)?.cents || 0), 0);
+  const before = m.projection(span), after = m.tryConfig(alt, span);
+  const held = move.take.reduce((a, x) => a + x.cents, 0);
+  const note = !held ? `${name(move.from)}’s money was already sent, so there’s nothing to transfer. Only the two budgets change.`
+    : move.to > move.from ? `Leave ${dollars(held)} in checking from the ${move.take.map(x => esc(fmtDate(x.date))).join(' and ')} paycheck${move.take.length > 1 ? 's' : ''}.${held < move.cents ? ' The rest was already sent.' : ''}`
+    : `${move.to < monthKey(m.today) ? `The ${dollars(held)} ${name(move.to)} used already came out of checking.` : `${dollars(held)} comes out of checking first.`} The ${move.take.map(x => esc(fmtDate(x.date))).join(' and ')} paycheck${move.take.length > 1 ? 's put' : ' puts'} it back.`;
+  const group = (title, rows) => `<div class="stub-sec" style="margin-top:0">${esc(title)}</div>${rows.join('')}`;
+  return `${group(bucket.label, months.map(k => row(name(k), amount(doc.config, k), amount(alt, k))))}
+    ${rest ? `<div style="height:10px"></div>${group(rest.label, months.filter(k => k >= monthKey(m.today)).map(k => row(name(k), gets(before, k), gets(after, k))))}` : ''}
+    <div class="small muted mt8">${note}</div>`;
 }
 
 /** A take-home from a real stub that no longer matches it, because you changed the 401(k). */
@@ -446,6 +566,7 @@ export const planActions = {
   'open-paycheck': el => { picked = el.dataset.date; ui.tab = 'plan'; saveUi(); return 'render'; },
   'paycheck-history': (el, m) => openPaycheckHistory(m),
   'edit-k401': (el, m) => openK401Sheet(m, el.dataset.date),
+  'move-money': (el, m) => openMoveSheet(m, { from: el.dataset.month }),
   'toggle-sent': (el, m) => {
     const { date, bucket, state } = el.dataset;
     if (state === 'partial') { openPartialSheet(m, date, bucket, Number(el.dataset.left)); return; }

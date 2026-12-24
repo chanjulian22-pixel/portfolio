@@ -8,7 +8,7 @@ import { addDays, addMonths, yearOf, paydaysBetween } from '../domain/dates.js';
 import { parseCents } from '../domain/money.js';
 import { loanBalance } from '../domain/balances.js';
 import { bucketColor } from './common.js';
-import { openK401Sheet } from './plan.js';
+import { openK401Sheet, openMoveSheet } from './plan.js';
 import { DEMO } from '../demo.js';
 
 const rerender = () => window.dispatchEvent(new Event('ledger:render'));
@@ -379,6 +379,7 @@ function openPhase(m, id, copyFrom = null) {
   };
   const rows = doc.config.buckets.filter(b => isAllocatable(b) && !b.isResidual);
   const residual = doc.config.buckets.find(b => b.isResidual);
+  let freedCents = 0, okCents = 0; // what the edit takes away from buckets, and how much of that you said the rest bucket gets
   openSheet({
     title: src ? 'Edit phase' : 'New phase', submitLabel: 'Save',
     body: `
@@ -393,6 +394,7 @@ function openPhase(m, id, copyFrom = null) {
         </div>
       </div>
       <p class="note">${esc(residual?.label || 'The residual bucket')} gets whatever’s left, worked out from your take-home on the phase’s start date. Savings targets and annual limits still apply on top of this.</p>
+      <div id="p-freed"></div>
       <label class="field"><span>Note</span><textarea name="note" maxlength="300" placeholder="Why this phase exists">${esc(p.note || '')}</textarea></label>
       <p class="err" id="p-err"></p>
       ${src ? `<div class="grid2"><button type="button" class="btn" id="p-copy">Duplicate</button><button type="button" class="btn danger" id="p-del">${ICON.trash}Delete</button></div>` : ''}`,
@@ -412,7 +414,40 @@ function openPhase(m, id, copyFrom = null) {
           $(`#th${i}`, root).textContent = money(th, { mask: false });
         }
       };
-      root.addEventListener('input', preview);
+      // Lowering an amount frees up money. Ask where it goes rather than assuming it's for the bucket that gets the rest.
+      const text = () => new Map(rows.flatMap(b => [`p1_${b.id}`, `p2_${b.id}`]).map(n => [n, f[n].value]));
+      const opened = text();
+      const total = (vals, b) => ['p1', 'p2'].reduce((a, k) => a + (parseCents(vals.get(`${k}_${b.id}`) || '0') || 0), 0);
+      const askFreed = () => {
+        const now = text();
+        const drops = rows.map(b => ({ b, cents: total(opened, b) - total(now, b) }));
+        const freed = drops.reduce((a, x) => a + x.cents, 0);
+        const most = drops.sort((a, b) => b.cents - a.cents)[0];
+        const over = p.endDate < m.today.slice(0, 8) + '01';
+        if (!(freed > 0) || over || !residual) { freedCents = 0; $('#p-freed', root).innerHTML = ''; return; }
+        freedCents = freed;
+        const each = f.start.value.slice(0, 7) === f.end.value.slice(0, 7) ? '' : ' a month';
+        $('#p-freed', root).innerHTML = okCents === freed
+          ? `<div class="notice"><p>${esc(residual.label)} gets the extra ${money(freed, { mask: false })}${each}.</p></div>`
+          : `<div class="notice"><div style="flex:1;min-width:0"><p><strong>That frees up ${money(freed, { mask: false })}${each}.</strong> Where should it go?</p>
+            <div class="actions" style="flex-direction:column"><button type="button" class="btn small primary" id="p-move">Use it in another month</button><button type="button" class="btn small" id="p-rest">Add to ${esc(residual.label)}</button></div></div></div>`;
+        $('#p-rest', root)?.addEventListener('click', () => { okCents = freed; $('#p-err', root).textContent = ''; askFreed(); });
+        $('#p-move', root)?.addEventListener('click', () => {
+          const from = [f.start.value.slice(0, 7), m.today.slice(0, 7)].sort()[1];
+          openMoveSheet(m, {
+            bucketId: most.b.id, cents: Math.min(most.cents, freed), from,
+            onSaved: () => {
+              // The move does the lowering, for that month only, so the phase keeps its own amounts.
+              for (const k of ['p1', 'p2']) f[`${k}_${most.b.id}`].value = opened.get(`${k}_${most.b.id}`);
+              $('#p-err', root).textContent = '';
+              preview(); askFreed();
+              const same = [...text()].every(([n, v]) => v === opened.get(n)) && f.label.value === p.label && f.start.value === p.startDate && f.end.value === p.endDate && f.note.value === (p.note || '');
+              if (src && same) sheet.close();
+            },
+          });
+        });
+      };
+      root.addEventListener('input', () => { preview(); askFreed(); });
       preview();
       $('#p-del', root)?.addEventListener('click', () => {
         if (!confirm(`Delete “${p.label}”?`)) return;
@@ -433,6 +468,7 @@ function openPhase(m, id, copyFrom = null) {
         if (!Number.isFinite(p1) || !Number.isFinite(p2) || p1 < 0 || p2 < 0) return err(`Check the amounts for ${b.label}.`);
         if (p1 || p2) amounts[b.id] = { p1, p2 };
       }
+      if (freedCents !== okCents && freedCents > 0) { $('#p-freed', form).scrollIntoView({ block: 'center' }); return err(`Choose where the ${money(freedCents, { mask: false })} goes first.`); }
       const pay = payFor(f.start.value, doc.config.incomes, m.periods);
       if (pay) {
         for (const i of [1, 2]) {

@@ -45,7 +45,7 @@ export function spendingView(m) {
       ${budget ? `<div class="mt12">${meter(s.spent / budget, { color: over ? 'var(--bad-mark)' : 'var(--ink)', pace })}</div>
       <div class="meter-legend"><span>${left >= 0 ? `<strong>${money(left)}</strong> left` : `<strong class="bad">${money(-left)}</strong> over`}</span>
       <span>${isNow && left > 0 ? `${money(Math.floor(left / (days - d + 1)), { whole: true })}/day · ${days - d + 1} days` : `${s.count} transactions`}</span></div>` : ''}
-      <p class="note" style="margin:10px 0 0">${bud.source === 'plan' ? 'Budget comes from what your plan sends to spending money this month.' : bud.source === 'override' ? 'Custom budget for this month.' : 'No plan covers this month — tap Budget to set one.'}${s.credits ? ` Includes ${money(s.credits)} of refunds and paybacks.` : ''}</p>
+      <p class="note" style="margin:10px 0 0">${bud.source === 'plan' ? `Budget comes from what your plan sends to spending money this month${bud.movedCents ? `, ${bud.movedCents > 0 ? 'plus' : 'minus'} ${money(Math.abs(bud.movedCents))} you moved ${bud.movedCents > 0 ? 'from' : 'to'} another month` : ''}.` : bud.source === 'override' ? 'Custom budget for this month.' : 'No plan covers this month — tap Budget to set one.'}${s.credits ? ` Includes ${money(s.credits)} of refunds and paybacks.` : ''}</p>
     </div>`;
 
   const owed = outstandingWork(doc.transactions);
@@ -325,7 +325,7 @@ function openBudgetSheet(m, month) {
     submitLabel: 'Save',
     body: `
       <div class="amount-input"><span>$</span><input name="amount" inputmode="decimal" placeholder="0" value="${Number.isInteger(cur) ? (cur / 100).toFixed(2) : plan.cents ? (plan.cents / 100).toFixed(2) : ''}"></div>
-      <p class="note" style="text-align:center">${plan.source === 'plan' ? `Your plan sends <strong>${money(plan.cents)}</strong> to spending money this month.` : 'No plan phase covers this month.'}<br>Set a custom amount for rollovers or one-off months.</p>
+      <p class="note" style="text-align:center">${plan.source === 'plan' ? `Your plan has <strong>${money(plan.cents)}</strong> of spending money for this month${plan.movedCents ? `, counting ${money(Math.abs(plan.movedCents))} moved ${plan.movedCents > 0 ? 'in from' : 'to'} another month` : ''}.` : 'No plan phase covers this month.'}<br>Set a custom amount for rollovers or one-off months.</p>
       ${Number.isInteger(cur) ? '<button type="button" class="btn block mt16" id="b-reset">Use the plan amount</button>' : ''}
       <p class="err" id="b-err"></p>`,
     onMount: (root, sheet) => {
