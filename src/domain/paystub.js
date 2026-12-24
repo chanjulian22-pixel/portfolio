@@ -75,10 +75,13 @@ export function stubTotals(stub) {
  * A stub's totals with different 401(k) amounts put in, so its lines still add up to `netCents`, the
  * take-home that goes with them. Your other lines are untouched; what the change does to your taxes is
  * one line of its own (an estimate, negative when they go down).
+ *
+ * With `netKept` the amounts are a correction: taxes and take-home are what the stub says, and
+ * `gapCents` is how far the lines are now from adding up to it (above 0: they leave more than you got).
  * @param {ReturnType<typeof stubTotals>} totals a stub that has 401(k) lines
  * @param {{preTax: number, roth: number, match: number}} k
  */
-export function stubWithK401(totals, k, netCents) {
+export function stubWithK401(totals, k, netCents, { netKept = false } = {}) {
   const now = totals.k401;
   if (k.preTax === now.preTax && k.roth === now.roth && k.match === now.match) return totals;
   const want = [['pretax', 'pretax', k.preTax, '401(k) before tax'], ['roth', 'aftertax', k.roth, 'Roth 401(k)'], ['match', 'employer', k.match, '401(k) match']];
@@ -90,11 +93,12 @@ export function stubWithK401(totals, k, netCents) {
     if (cents > 0) lines.splice(pos, 0, { label: at < 0 ? name : totals.lines[at].label, cents, group, k401: tag });
   }
   const preTax = totals.preTax - now.preTax + k.preTax, afterTax = totals.afterTax - now.roth + k.roth;
-  const taxes = totals.gross - preTax - afterTax - netCents;
+  const left = totals.gross - preTax - afterTax - netCents;
+  const taxes = netKept ? totals.taxes : left, gapCents = left - taxes;
   if (taxes !== totals.taxes) lines.push({ label: 'Tax change from your 401(k) edit', cents: taxes - totals.taxes, group: 'tax' });
   return {
     ...totals, lines, taxes, preTax, afterTax, deductions: preTax + afterTax, net: netCents,
-    employer: totals.employer - now.match + k.match, k401: { preTax: k.preTax, roth: k.roth, match: k.match }, edited: true,
+    employer: totals.employer - now.match + k.match, k401: { preTax: k.preTax, roth: k.roth, match: k.match }, edited: true, gapCents,
   };
 }
 

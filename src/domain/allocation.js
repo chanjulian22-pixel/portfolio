@@ -5,7 +5,7 @@ import { taxYear } from './taxdata.js';
 import { addDays, yearOf } from './dates.js';
 import { applyRate, sum } from './money.js';
 import { incomeExtras, stubTotals, stubWithK401 } from './paystub.js';
-import { k401On, k401Amounts } from './k401.js';
+import { k401On, k401Amounts, k401Before, netStays } from './k401.js';
 
 export class AllocationError extends Error {
   constructor(message, detail) { super(message); this.name = 'AllocationError'; this.detail = detail; }
@@ -31,8 +31,9 @@ export function incomeOn(date, incomes) {
  * from a stub (`actualTakeHomeCents`), or the estimate — which counts the income's extra pay and
  * benefit deductions. A stub's 401(k) and match lines also replace the estimated 401(k) amounts.
  *
- * 401(k) amounts you set yourself (`income.k401`, see k401.js) win over both. Take-home then moves by
- * what the change costs after tax: the stub's net (or the typed one) plus the estimated difference.
+ * 401(k) amounts you set yourself (`income.k401`, see k401.js) win over both. A correction leaves a
+ * real take-home alone (`netKept`); a change moves it by what it costs after tax: the stub's net (or
+ * the typed one) plus the estimated difference.
  */
 export function payFor(date, incomes, payPeriodsPerYear = 24) {
   const income = incomeOn(date, incomes);
@@ -61,14 +62,17 @@ export function payFor(date, incomes, payPeriodsPerYear = 24) {
   let pay = own, takeHomeCents = real ?? own.perPaycheck.takeHome, shownStub = stub;
 
   const k401Edit = k401On(income, date);
+  const netKept = !!k401Edit && real != null && netStays(income, k401Edit);
   if (k401Edit) {
-    const k = k401Amounts(k401Edit, stub ? stub.gross : grossPP);
+    const amounts = e => k401Amounts(e, stub ? stub.gross : grossPP);
+    const k = amounts(k401Edit), before = k401Before(income, k401Edit);
+    if (before) ({ preTax: preTaxDeferralCents, roth: rothDeferralCents } = amounts(before));
     const at = (preTaxCents, rothCents) => computePay({ ...taxInputs, k401PerPaycheck: { preTaxCents, rothCents } });
     pay = at(k.preTax, k.roth);
-    takeHomeCents = real == null
-      ? pay.perPaycheck.takeHome
+    takeHomeCents = real == null ? pay.perPaycheck.takeHome
+      : netKept ? real
       : real + pay.perPaycheck.takeHome - at(preTaxDeferralCents, rothDeferralCents).perPaycheck.takeHome;
-    shownStub = stub401 ? stubWithK401(stub, k, takeHomeCents) : null;
+    shownStub = stub401 ? stubWithK401(stub, k, takeHomeCents, { netKept }) : netKept ? stub : null;
     preTaxDeferralCents = k.preTax;
     rothDeferralCents = k.roth;
     matchCents = k.match;
@@ -83,6 +87,7 @@ export function payFor(date, incomes, payPeriodsPerYear = 24) {
     source: real != null ? 'stub' : 'estimate',
     grossCents: stub ? stub.gross : grossPP,
     k401Edit,
+    netKept,
     deferralCents: preTaxDeferralCents + rothDeferralCents,
     preTaxDeferralCents,
     rothDeferralCents,
