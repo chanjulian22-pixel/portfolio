@@ -102,6 +102,9 @@ export function stubWithK401(totals, k, netCents, { netKept = false } = {}) {
   };
 }
 
+/** A stub's totals with the take-home you typed as its net; `gapCents` as in stubWithK401. */
+export const stubWithNet = (totals, netCents) => ({ ...totals, net: netCents, gapCents: totals.gross - totals.preTax - totals.afterTax - totals.taxes - netCents });
+
 /**
  * An income's per-paycheck extras as annual amounts for the tax engine. The older single field
  * `otherPreTaxDeductionsCents` (already annual) is added to the before-tax total.

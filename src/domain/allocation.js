@@ -4,8 +4,9 @@ import { computePay } from './tax.js';
 import { taxYear } from './taxdata.js';
 import { addDays, yearOf } from './dates.js';
 import { applyRate, sum } from './money.js';
-import { incomeExtras, stubTotals, stubWithK401 } from './paystub.js';
+import { incomeExtras, stubTotals, stubWithK401, stubWithNet } from './paystub.js';
 import { k401On, k401Amounts, k401Before, netStays } from './k401.js';
+import { takeHomeOn } from './takehome.js';
 
 export class AllocationError extends Error {
   constructor(message, detail) { super(message); this.name = 'AllocationError'; this.detail = detail; }
@@ -34,6 +35,8 @@ export function incomeOn(date, incomes) {
  * 401(k) amounts you set yourself (`income.k401`, see k401.js) win over both. A correction leaves a
  * real take-home alone (`netKept`); a change moves it by what it costs after tax: the stub's net (or
  * the typed one) plus the estimated difference.
+ *
+ * A take-home you typed for the paycheck itself (`income.takeHome`, see takehome.js) beats all of it.
  */
 export function payFor(date, incomes, payPeriodsPerYear = 24) {
   const income = incomeOn(date, incomes);
@@ -77,6 +80,11 @@ export function payFor(date, incomes, payPeriodsPerYear = 24) {
     rothDeferralCents = k.roth;
     matchCents = k.match;
   }
+  const takeHomeSet = takeHomeOn(income, date);
+  if (takeHomeSet) {
+    takeHomeCents = takeHomeSet.cents;
+    if (shownStub) shownStub = stubWithNet(shownStub, takeHomeCents);
+  }
   return {
     income,
     pay,
@@ -84,7 +92,8 @@ export function payFor(date, incomes, payPeriodsPerYear = 24) {
     stub: shownStub,
     takeHomeCents,
     estimatedTakeHomeCents: pay.perPaycheck.takeHome,
-    source: real != null ? 'stub' : 'estimate',
+    source: takeHomeSet ? 'typed' : real != null ? 'stub' : 'estimate',
+    takeHomeSet,
     grossCents: stub ? stub.gross : grossPP,
     k401Edit,
     netKept,

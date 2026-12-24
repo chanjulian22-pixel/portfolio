@@ -5,12 +5,11 @@
 //     from    the payday it starts on
 //     once    true: only that payday; otherwise every paycheck from then on
 //     origin  on a copy carried into a later salary: the payday the edit was made from
-//     keepNet true: take-home stays what you really got (the old amounts were wrong); false: it moves
-//             with the 401(k) (you changed it). Left out, netStays below decides
+//     keepNet false: a real take-home moves with the 401(k) (you changed what you put in). Otherwise it
+//             stays what you really got (the old amounts were wrong)
 //     unit    'cents' → preTax / roth / match are cents per paycheck
 //             'rate'  → they're shares of gross pay (0.06 = 6%)
 import { applyRate } from './money.js';
-import { nextPayday } from './dates.js';
 
 const isoOk = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
 const byFrom = (a, b) => a.from.localeCompare(b.from);
@@ -47,21 +46,15 @@ export function k401Amounts(entry, grossCents) {
 export const coversStub = (income, entry) => !!income.stub?.date && entry.from <= income.stub.date;
 
 /**
- * Whether a salary's real take-home (from a stub, or typed) holds under an entry. It does when the
- * entry corrects the paycheck the take-home came from: what you were paid is a fact, whatever the
- * 401(k) turns out to be. An entry covering the salary's first payday is the same case when there's no
- * stub date to go by, since there's no earlier paycheck the take-home could describe instead.
+ * Whether a salary's real take-home (from a stub, or typed) holds under an entry. It does unless you
+ * said your pay changes too, and always for the paycheck the stub is for: what you were paid is a fact.
  */
-export function netStays(income, entry) {
-  if (coversStub(income, entry)) return true;
-  if (typeof entry.keepNet === 'boolean') return entry.keepNet;
-  return !income.stub && entry.from <= (nextPayday(income.from)?.date || income.from);
-}
+export const netStays = (income, entry) => coversStub(income, entry) || entry.keepNet !== false;
 
 /** The correction a later change is measured from: the last entry at or before it that kept take-home. */
 export function k401Before(income, entry) {
   return cleanK401(income.k401)
-    .filter(e => e.from <= entry.from && !(e.from === entry.from && !!e.once === !!entry.once) && (!e.once || e.from === income.stub?.date) && netStays(income, e))
+    .filter(e => e.from <= entry.from && !(e.from === entry.from && !!e.once === !!entry.once) && (!e.once || !income.stub || e.from === income.stub.date) && netStays(income, e))
     .pop() || null;
 }
 
@@ -69,7 +62,8 @@ const withList = (income, list) => {
   const { k401, ...rest } = income;
   return list.length ? { ...rest, k401: cleanK401(list) } : rest;
 };
-const currentIndex = (incomes, date) => incomes.reduce((hit, inc, i) => (inc.from <= date && (hit < 0 || inc.from >= incomes[hit].from) ? i : hit), -1);
+/** The position of the salary in effect on `date`, or -1. */
+export const currentIndex = (incomes, date) => incomes.reduce((hit, inc, i) => (inc.from <= date && (hit < 0 || inc.from >= incomes[hit].from) ? i : hit), -1);
 
 /**
  * Set the 401(k) for the paycheck on `date` — only that one (`once`), or it and every one after.
