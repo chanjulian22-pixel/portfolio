@@ -3,6 +3,7 @@
 import { parseCents } from './domain/money.js';
 import { cleanEarnings, cleanDeductions, cleanStub } from './domain/paystub.js';
 import { cleanK401 } from './domain/k401.js';
+import { splitK401 } from './domain/k401accounts.js';
 import { cleanTakeHome } from './domain/takehome.js';
 import { cleanMoves } from './domain/moves.js';
 import { DEMO, demoDoc } from './demo.js';
@@ -53,6 +54,7 @@ export function emptyDoc() {
   };
 }
 
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const isInt = Number.isInteger;
 const str = (v, max = 120) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 const isoOk = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
@@ -94,7 +96,7 @@ export function sanitizeDoc(d) {
     ...(isInt(c.investGoalCents) && c.investGoalCents > 0 ? { investGoalCents: c.investGoalCents } : {}),
   };
   const rows = (list, ok) => (Array.isArray(list) ? list.filter(x => x && typeof x === 'object' && ok(x)) : []);
-  return {
+  const clean = {
     app: 'ledger', version: 2,
     config,
     accounts: cleanAccounts(d.accounts),
@@ -120,6 +122,8 @@ export function sanitizeDoc(d) {
     dividendChecks: d.dividendChecks && typeof d.dividendChecks === 'object' ? Object.fromEntries(Object.entries(d.dividendChecks).filter(([k]) => /^\d{4}-\d{2}$/.test(k))) : {},
     dismissed: Array.isArray(d.dismissed) ? d.dismissed : [],
   };
+  splitK401(clean, today());
+  return clean;
 }
 
 /** Pull holdings from the first version of the app (same site, same phone) into this one. */
@@ -158,6 +162,7 @@ export const docVersion = () => version;
 
 export function save() {
   version++;
+  splitK401(doc, today()); // Roth 401(k) money may have just been added to the plan
   const ok = write(KEY, doc);
   return ok;
 }
