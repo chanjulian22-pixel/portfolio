@@ -1,6 +1,6 @@
 import { doc, ui, saveUi, save, newId } from '../store.js';
 import { meter, stackBar, chart } from '../charts.js';
-import { money, compact, shares, pct, fmtDate, fmtMonth, timeAgo, esc, ICON, openSheet, toast, todayISO, $ } from '../ui.js';
+import { money, compact, shares, pct, fmtDate, fmtMonth, timeAgo, esc, ICON, openSheet, toast, todayISO, view, $ } from '../ui.js';
 import { priceOf, prices, accountValue } from '../prices.js';
 import { rebalance, sleeveWeights } from '../domain/rebalance.js';
 import { dividendsInYear, dividendCheckMonth, divFreq, fundsDue, DEFAULT_DIV_FREQ } from '../domain/dividends.js';
@@ -8,7 +8,7 @@ import { applyBuys, undoBuys, applyDividend, undoDividend, accountReturns } from
 import { parseCents } from '../domain/money.js';
 import { addMonths, addDays, monthsBetween, monthEnd } from '../domain/dates.js';
 import { openLines } from '../domain/paychecks.js';
-import { payrollK401, k401Worth, k401InTransit } from '../domain/balances.js';
+import { payrollK401, k401Worth, k401Split, k401InTransit } from '../domain/balances.js';
 import { bucketColor, notice } from './common.js';
 
 const normTicker = t => { const s = String(t ?? '').trim().toUpperCase().replace(/\s+/g, ''); return /^[A-Z0-9][A-Z0-9.\-]{0,14}$/.test(s) ? s : ''; };
@@ -55,13 +55,30 @@ export const pendingBuys = acctId => doc.contributions
   .filter(c => c.pendingBuy && liveAccountFor(c.bucketId)?.id === acctId)
   .sort((x, y) => x.date.localeCompare(y.date));
 
+/** Which side of the 401(k) an account holds: 'pretax' (traditional), 'roth', 'all' when it's one account, or null. */
+function k401Side(a) {
+  const b = doc.config.buckets.find(x => x.kind === 'pretax');
+  return !b || !a ? null : a.id === b.rothAccount ? 'roth' : a.id !== b.account ? null : b.rothAccount ? 'pretax' : 'all';
+}
+const k401Accounts = () => doc.accounts.filter(k401Side);
+const bucketFor = (m, a) => m.buckets.find(b => b.account === a.id || b.rothAccount === a.id);
+const acctColor = (a, bucket) => (k401Side(a) === 'roth' ? 'var(--s5)' : bucketColor(bucket)); // same as Roth on the Plan tab
+
 /**
- * The 401(k)'s put in / worth numbers, when `a` is the account it's in and they come from paychecks and
- * the values you enter rather than from holdings with prices.
+ * A 401(k) account's put in / worth numbers, when they come from paychecks and the values you enter
+ * rather than from holdings with live prices or a cost basis.
  */
 export function k401For(a, today) {
-  const w = k401Worth({ config: doc.config, snapshots: doc.snapshots, asOf: today });
-  return w && w.accountId === a.id && (w.enteredByYou || (!a.holdings.length && !a.cash) || !accountValue(a, doc.tickerMeta).priced) ? w : null;
+  const side = k401Side(a);
+  if (!side) return null;
+  const all = k401Worth({ config: doc.config, snapshots: doc.snapshots, asOf: today });
+  const w = { ...all, ...(all.parts[side] || {}), side };
+  const held = x => x.holdings.length > 0 || x.cash > 0;
+  if (w.enteredByYou || !held(a) || k401Accounts().some(x => held(x) && !accountValue(x, doc.tickerMeta).priced)) return w;
+  if (!a.holdings.length || a.holdings.some(h => Number.isInteger(h.costCents) || !priceOf(h.ticker, doc.tickerMeta).manual)) return null;
+  // Shares at a price you typed: what your paychecks put in is the cost
+  const valueCents = accountValue(a, doc.tickerMeta).cents, gainCents = valueCents - w.putInCents;
+  return { ...w, valueCents, sinceCents: 0, gainCents, gainPct: w.putInCents > 0 ? gainCents / w.putInCents : 0, known: true, byShares: true };
 }
 const hasReturns = (a, today) => (k401For(a, today) ? k401For(a, today).known : a.holdings.length > 0);
 
@@ -102,7 +119,7 @@ export function removeContribution(c) {
 }
 
 export function investView(m) {
-  const liveAccts = doc.accounts.map(a => ({ a, v: m.accountValues[a.id], bucket: m.buckets.find(b => b.account === a.id) }));
+  const liveAccts = doc.accounts.map(a => ({ a, v: m.accountValues[a.id], bucket: bucketFor(m, a) }));
   const day = liveAccts.reduce((s, x) => s + (x.v.hasPositions ? x.v.dayCents : 0), 0);
   const base = m.nw.invested - day;
   const year = Number(m.today.slice(0, 4));
@@ -154,7 +171,7 @@ function accountCard(m, a, v, bucket) {
   const usesLive = v.hasPositions && !k401;
   const pending = pendingBuys(a.id);
   const pendingTotal = pending.filter(c => c.date <= m.today).reduce((s, c) => s + c.cents, 0); // same rule as net worth
-  const value = usesLive ? v.cents + pendingTotal : bal?.cents ?? 0;
+  const value = k401 ? k401.valueCents : usesLive ? v.cents + pendingTotal : bal?.cents ?? 0;
   const rows = a.holdings.map(h => {
     const p = priceOf(h.ticker, doc.tickerMeta);
     return { h, p, value: p ? Math.round(h.shares * p.cents) : null };
@@ -166,7 +183,7 @@ function accountCard(m, a, v, bucket) {
 
   let html = `<div class="card flush">
     <div class="card-h" style="align-items:center">
-      <div class="row-flex" style="gap:8px">${bucket ? `<span class="dot" style="background:${bucketColor(bucket)}"></span>` : ''}<h2>${esc(a.name)}</h2></div>
+      <div class="row-flex" style="gap:8px">${bucket ? `<span class="dot" style="background:${acctColor(a, bucket)}"></span>` : ''}<h2>${esc(a.name)}</h2></div>
       <button class="link" data-action="edit-account" data-id="${esc(a.id)}">Edit${ICON.chevR}</button>
     </div>
     <div style="padding:0 18px 6px">
@@ -178,6 +195,7 @@ function accountCard(m, a, v, bucket) {
     </div>`;
   if (rows.length) {
     html += `<div class="rows plain" style="margin:0">${rows.map(({ h, p, value: hv }) => {
+      if (k401 && oneFund()) return k401Row(k401, h);
       const label = doc.tickerMeta[h.ticker]?.label;
       return `<button class="row" data-action="edit-holding" data-acct="${esc(a.id)}" data-ticker="${esc(h.ticker)}">
         <span class="row-main"><span class="row-title" style="display:block">${esc(h.ticker)}${label ? ` <span class="muted" style="font-weight:400">${esc(label)}</span>` : ''}</span>
@@ -195,7 +213,7 @@ function accountCard(m, a, v, bucket) {
     ${historyRow(m, a)}
     </div>`;
   }
-  if (k401) html += `<div style="padding:8px 18px 12px;display:flex;gap:8px"><button class="btn small${k401.known ? '' : ' primary'}" data-action="k401-value">${k401.known ? 'Update value' : 'Enter its value'}</button>${k401.known || rows.length ? '' : `<button class="btn small" data-action="add-holding" data-acct="${esc(a.id)}">${ICON.plus}Holding</button>`}</div>`;
+  if (k401) html += `<div style="padding:8px 18px 12px;display:flex;gap:8px"><button class="btn small${k401.known ? '' : ' primary'}" data-action="k401-value">${oneFund() ? (k401.known ? 'Update value or shares' : 'Enter value and shares') : k401.known ? 'Update value' : 'Enter its value'}</button>${oneFund() ? '' : `<button class="btn small" data-action="add-holding" data-acct="${esc(a.id)}">${ICON.plus}Holding</button>`}</div>`;
   else html += rows.length
     ? `<div style="padding:8px 18px 12px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn small" data-action="log-buy" data-acct="${esc(a.id)}">${ICON.plus}Buy</button><button class="btn small" data-action="log-dividend" data-acct="${esc(a.id)}">${ICON.plus}Dividend</button><button class="btn small" data-action="add-holding" data-acct="${esc(a.id)}">${ICON.plus}Fund</button></div>`
     : `<div style="padding:8px 18px 12px;display:flex;gap:8px"><button class="btn small" data-action="add-holding" data-acct="${esc(a.id)}">${ICON.plus}Holding</button>${a.cash ? '' : `<button class="btn small" data-action="edit-cash" data-acct="${esc(a.id)}">${ICON.plus}Cash</button>`}</div>`;
@@ -219,9 +237,31 @@ function accountCard(m, a, v, bucket) {
 // ---------------------------------------------------------------- 401(k): put in vs. worth
 const gainText = w => `<span class="${w.gainCents >= 0 ? 'good' : 'bad'}">${money(w.gainCents, { sign: true })} (${pct(w.gainPct, 2, { sign: true })})</span>`;
 
+const PUT_IN = { all: 'Your contributions and the match', pretax: 'Your before-tax contributions and the match', roth: 'Your Roth contributions' };
+
+/** Whether the 401(k) is in a single fund (or none yet), so one set of shares per account covers it. */
+const oneFund = () => { const all = k401Accounts(); return all.every(a => a.holdings.length <= 1 && !a.cash) && new Set(all.flatMap(a => a.holdings.map(h => h.ticker))).size <= 1; };
+/** The last value entered together with shares: it gives the price of one share that day. */
+const lastPriced = () => doc.snapshots.filter(s => s.price > 0 && s.bucketId === doc.config.buckets.find(b => b.kind === 'pretax')?.id)
+  .sort((x, y) => x.date.localeCompare(y.date) || (x.at || 0) - (y.at || 0)).pop() || null;
+const shares6 = n => (view.hidden ? shares(n) : String(Math.round(n * 1e6) / 1e6)); // 401(k) sites count to six decimals
+const perShare = p => money(Math.round(p * 100), { mask: false });
+
+function k401Row(w, h) {
+  const now = w.snap?.price > 0 ? w.snap : null, last = now || lastPriced(), typed = w.byShares && priceOf(h.ticker, doc.tickerMeta);
+  const label = doc.tickerMeta[h.ticker]?.label;
+  const [sub, v, s] = now ? [` × ${perShare(now.price)}`, money(w.baseCents), `on ${fmtDate(now.date)}`]
+    : typed ? [` × ${perShare(typed.cents / 100)}`, money(w.valueCents), 'manual price']
+    : last ? [` on ${fmtDate(last.date)}`, '—', 'update shares'] : ['', '—', 'enter its value'];
+  return `<button class="row" data-action="k401-value"><span class="row-main"><span class="row-title" style="display:block">${esc(h.ticker)}${label ? ` <span class="muted" style="font-weight:400">${esc(label)}</span>` : ''}</span>
+      <span class="row-sub" style="display:block">${shares6(h.shares)} sh${esc(sub)}</span></span>
+    <span class="row-end"><span class="v${v === '—' ? ' muted' : ''}" style="display:block">${v}</span><span class="s" style="display:block">${esc(s)}</span></span></button>`;
+}
+
 function k401Line(w) {
-  if (!w.known) return w.putInCents ? 'What your paychecks have put in. Enter what it’s worth to see your gain.' : 'Fills in from your paychecks.';
-  return w.sinceCents ? `${money(w.snap.cents)} on ${esc(fmtDate(w.snap.date))} + ${money(w.sinceCents)} put in since` : `Worth this on ${esc(fmtDate(w.snap.date))}`;
+  if (!w.known) return w.putInCents ? `${PUT_IN[w.side]} so far, from your paychecks. Enter what it’s worth to see your gain.` : 'Fills in from your paychecks.';
+  if (w.byShares) return 'Your shares at the price you entered';
+  return w.sinceCents ? `${money(w.baseCents)} on ${esc(fmtDate(w.snap.date))} + ${money(w.sinceCents)} put in since` : `Worth this on ${esc(fmtDate(w.snap.date))}`;
 }
 
 function k401Block(w) {
@@ -229,33 +269,50 @@ function k401Block(w) {
   return `<div class="mt12">${splitBar(w.putInCents, w.gainCents)}
     <div class="meter-legend"><span class="row-flex" style="gap:6px"><span class="dot" style="background:var(--s1)"></span>Put in ${money(w.putInCents)}</span>
       <span class="row-flex" style="gap:6px;font-weight:600"><span class="dot" style="background:var(--s3)"></span>${gainText(w)}</span></div>
-    <div class="small muted mt8">Put in is your contributions and the match, from your paychecks.</div>
+    <div class="small muted mt8">Put in: ${PUT_IN[w.side].replace('Your', 'your')}, from your paychecks.</div>
   </div>`;
 }
 
 /**
- * Enter what the 401(k) is worth now. What you put in is never typed here: it comes from your
- * paychecks, and the difference is the gain. A contribution that hasn't arrived yet stays on top.
+ * Enter what the 401(k) is worth now: one total for both accounts, and the shares each contribution
+ * bought, the way a 401(k) site lists them (before tax, match, Roth). They add to the ones you have,
+ * divide the total, and give the fund's price, since a 401(k) fund often has no live one. What you put
+ * in is never typed here: it comes from your paychecks, and the difference is the gain. A contribution
+ * that hasn't arrived yet stays on top.
  */
 export function openK401ValueSheet(m) {
   const w = k401Worth({ config: doc.config, snapshots: doc.snapshots, asOf: m.today });
   if (!w) return;
   const recent = k401InTransit({ config: doc.config, asOf: m.today });
   const plain = c => money(c, { mask: false });
+  const gain = (g, put, digits = 2) => `${money(g, { sign: true, mask: false })}${put > 0 ? ` (${pct(g / put, digits, { sign: true })})` : ''}`;
   const row = e => `<div class="row"><span class="row-main"><span class="row-title" style="display:block">${esc(fmtDate(e.date, { year: true }))}</span><span class="row-sub" style="display:block">${plain(e.putInCents)} put in</span></span>
-    <span class="row-end"><span class="v" style="display:block">${plain(e.cents)}</span><span class="s" style="display:block;color:var(--${e.gainCents >= 0 ? 'good' : 'bad'})">${money(e.gainCents, { sign: true, mask: false })} (${pct(e.gainPct, 1, { sign: true })})</span></span>
+    <span class="row-end"><span class="v" style="display:block">${plain(e.cents)}</span><span class="s" style="display:block;color:var(--${e.gainCents >= 0 ? 'good' : 'bad'})">${gain(e.gainCents, e.putInCents, 1)}</span></span>
     <button type="button" class="icon-btn" data-del="${esc(e.id)}" aria-label="Delete the ${esc(fmtDate(e.date))} value" style="width:32px;height:32px;color:var(--muted)">${ICON.x}</button></div>`;
+
+  // The accounts to give shares for, unless they hold several funds (those keep their own rows)
+  const accts = oneFund() ? k401Accounts().map(a => ({ a, side: k401Side(a) })) : [];
+  const two = accts.length === 2;
+  const held = accts.flatMap(x => x.a.holdings)[0];
+  const priced = lastPriced();
+  const sources = !accts.length ? [] : [['pretax', 'Before tax'], ['match', 'Match'], ...(two ? [['roth', 'Roth']] : [])]
+    .map(([key, label]) => ({ key, label, side: key === 'roth' ? 'roth' : accts[0].side }));
+  let fresh = false; // "Start over": what you type replaces the shares you have
+  const have = x => (fresh ? 0 : x.a.holdings[0]?.shares || 0);
+  const keepTotal = w.known && w.enteredByYou && w.sinceCents === 0; // a blank total means the last one still stands
   openSheet({
     title: '401(k) value', submitLabel: 'Save',
     body: `
-      <label class="field"><span>What the whole account is worth today ($)</span><input name="value" inputmode="decimal" autocomplete="off" placeholder="${(w.valueCents / 100).toFixed(2)}"></label>
+      <label class="field"><span>${two ? 'What both accounts are worth together today ($)' : 'What the whole account is worth today ($)'}</span><input name="value" inputmode="decimal" autocomplete="off" placeholder="${(w.valueCents / 100).toFixed(2)}">
+        ${keepTotal ? `<div class="hint">Leave it blank to keep ${plain(w.valueCents)} from ${esc(fmtDate(w.snap.date))}.</div>` : ''}</label>
       ${recent ? `<div class="group-h" style="margin-top:4px">Is the ${esc(fmtDate(recent.date))} contribution in it yet?</div>
       <div class="seg" id="v-in"><button type="button" data-in="1">Yes</button><button type="button" data-in="0">Not yet</button></div>
       <p class="note" id="v-in-hint" style="margin:8px 4px 14px"></p>` : ''}
-      <div class="card" style="padding:14px 16px">
-        <div class="between"><span class="small muted">You and the match put in</span><strong id="v-put">—</strong></div>
-        <div class="between mt8"><span class="small muted">Gain or loss</span><strong id="v-gain">—</strong></div>
-      </div>
+      ${sources.length ? `<div class="group-h" style="margin-top:4px">Shares</div>
+      <label class="field"><span>Fund</span><input name="fund" autocapitalize="characters" autocorrect="off" autocomplete="off" spellcheck="false" maxlength="15" placeholder="Ticker" value="${esc(held?.ticker || '')}"></label>
+      <div style="display:grid;grid-template-columns:repeat(${sources.length},1fr);gap:10px">${sources.map(s => `<label class="field"><span>${s.label}</span><input name="sh_${s.key}" inputmode="decimal" autocomplete="off" placeholder="0.000000"></label>`).join('')}</div>
+      <div class="note" id="v-have" style="margin:-4px 4px 14px"></div>` : ''}
+      <div class="card" style="padding:14px 16px" id="v-sum"></div>
       <p class="err" id="v-err"></p>
       <p class="note">What you put in comes from your paychecks. If the percentage doesn’t match your 401(k) site, check the amounts under Plan → 401(k) → Edit.</p>
       ${w.entries.length ? `<div class="group-h">Values you entered</div><div class="card flush"><div class="rows plain" style="margin:0">${w.entries.slice(0, 12).map(row).join('')}</div></div>` : ''}`,
@@ -263,20 +320,23 @@ export function openK401ValueSheet(m) {
       const f = sheet.form.elements;
       let picked = null; // until you say, guess from which total the value is closer to
       const sync = () => {
-        const cents = parseCents(f.value.value);
-        const ok = Number.isFinite(cents) && cents >= 0 && f.value.value.trim() !== '';
-        const isIn = !recent || (picked ?? (!ok || Math.abs(cents - w.valueCents) <= Math.abs(cents - (w.valueCents - recent.cents))));
-        sheet.form.dataset.in = isIn ? '1' : '0';
-        root.querySelectorAll('[data-in]').forEach(b => b.classList.toggle('on', (b.dataset.in === '1') === isIn));
-        if (recent) $('#v-in-hint', root).textContent = isIn ? 'The value already counts it.' : `Ledger adds its ${plain(recent.cents)} on top until your next value.`;
-        const put = w.putInCents - (isIn ? 0 : recent.cents), gain = cents - put;
-        $('#v-put', root).textContent = plain(put);
-        $('#v-gain', root).textContent = ok ? `${money(gain, { sign: true, mask: false })}${put > 0 ? ` (${pct(gain / put, 2, { sign: true })})` : ''}` : '—';
-        $('#v-gain', root).className = !ok ? '' : gain >= 0 ? 'good' : 'bad';
+        const r = sheet.form.read = read(f, picked);
+        root.querySelectorAll('[data-in]').forEach(b => b.classList.toggle('on', (b.dataset.in === '1') === r.isIn));
+        if (recent) $('#v-in-hint', root).textContent = r.isIn ? 'The value already counts it.' : `Ledger adds its ${plain(recent.cents)} on top until your next value.`;
+        const line = (label, cents, put) => `<div class="between mt8"><span class="small muted">${label}</span><span class="num"><strong>${cents == null ? '—' : plain(cents)}</strong>${cents == null ? '' : ` <span class="small ${cents - put >= 0 ? 'good' : 'bad'}">${gain(cents - put, put)}</span>`}</span></div>`;
+        $('#v-sum', root).innerHTML = `<div class="between"><span class="small muted">You and the match put in</span><strong class="num">${plain(both(r.put))}</strong></div>
+          ${line('Worth', r.ok ? r.cents : null, both(r.put))}${two && r.ok && !r.shareError ? line('Traditional', r.parts.pretax, r.put.pretax) + line('Roth', r.parts.roth, r.put.roth) : ''}
+          ${r.ok && r.price ? `<div class="between mt8"><span class="small muted">${esc(r.fund || 'Fund')} price</span><span class="num">${perShare(r.price)} a share</span></div>` : ''}${r.ok && r.price && r.jump ? `<div class="small mt8" style="color:var(--ink-2)">That’s ${pct(r.jump, 0, { sign: true })} from the ${perShare(priced.price)} on ${esc(fmtDate(priced.date))}. Check that every contribution’s shares are in.</div>` : ''}`;
+        if (sources.length) {
+          const own = accts.map(x => `${shares6(have(x))}${two ? (x.side === 'roth' ? ' Roth' : ' traditional') : ''}`).join(' and ');
+          $('#v-have', root).innerHTML = !held || fresh ? `Enter ${fresh ? 'all the shares you own' : 'the shares your contributions bought'}, from your 401(k) site’s transaction history.${two ? ' The match counts as traditional.' : ''}`
+            : `You have ${own}. New shares are added to these. <button type="button" class="link" id="v-fresh" style="display:inline;font-size:inherit">Start over</button>`;
+        }
         $('#v-err', root).textContent = '';
       };
       root.addEventListener('input', sync);
       root.addEventListener('click', e => {
+        if (e.target.closest('#v-fresh')) { fresh = true; sync(); f.sh_pretax.focus(); return; }
         const v = e.target.closest('[data-in]')?.dataset.in;
         if (v != null && e.target.closest('#v-in')) { picked = v === '1'; sync(); }
         const del = e.target.closest('[data-del]')?.dataset.del;
@@ -288,15 +348,67 @@ export function openK401ValueSheet(m) {
       sync();
     },
     onSubmit: form => {
-      const raw = form.elements.value.value.trim(), cents = parseCents(raw);
-      if (!raw || !Number.isFinite(cents) || cents < 0) { $('#v-err', form).textContent = 'Enter the account’s total from your 401(k) site.'; return false; }
-      const through = recent && form.dataset.in === '0' ? addDays(recent.date, -1) : m.today;
-      doc.snapshots = doc.snapshots.filter(s => !(s.bucketId === w.bucketId && s.date === m.today && s.through)); // one a day: the last one wins
-      doc.snapshots.push({ id: newId('s'), bucketId: w.bucketId, date: m.today, cents, through, at: Date.now() });
-      save(); toast('401(k) value saved'); rerender();
+      const r = form.read;
+      const err = msg => { $('#v-err', form).textContent = msg; return false; };
+      if (!r.ok) return err(`Enter the ${two ? 'two accounts’' : 'account’s'} total from your 401(k) site.`);
+      if (r.shareError) return err(r.shareError);
+      if (accts.length && f(form, 'fund').trim() && !r.fund) return err('Check the fund’s ticker: letters and numbers only.');
+      if (r.shares && !r.fund) return err('Enter the fund’s ticker for those shares.');
+      const entry = { cents: r.cents, ...(w.rothAccountId ? { roth: r.parts.roth } : {}), ...(r.price ? { price: r.price } : {}) };
+      if (r.kept) {
+        const { roth, price, ...old } = w.snap;
+        doc.snapshots = doc.snapshots.map(s => (s === w.snap ? { ...old, ...entry } : s));
+      } else {
+        doc.snapshots = doc.snapshots.filter(s => !(s.bucketId === w.bucketId && s.date === m.today && s.through)); // one a day: the last one wins
+        doc.snapshots.push({ id: newId('s'), bucketId: w.bucketId, date: m.today, through: r.through, at: Date.now(), ...entry });
+      }
+      saveShares(r);
+      save(); toast('401(k) saved'); rerender();
     },
   });
+
+  function f(form, name) { return form.elements[name]?.value ?? ''; }
+
+  /** What the form says: the total, how it divides, and what had gone in by then. */
+  function read(fields, picked) {
+    const raw = fields.value.value.trim(), typed = parseCents(raw);
+    const kept = !raw && keepTotal;
+    const cents = kept ? w.snap.cents : typed;
+    const ok = kept || (raw !== '' && Number.isFinite(typed) && typed >= 0);
+    const near = c => Math.abs(cents - c);
+    const isIn = !recent || (picked ?? (!raw || !ok || near(w.valueCents) <= near(w.valueCents - recent.cents)));
+    const through = kept ? w.snap.through : isIn ? m.today : addDays(recent.date, -1);
+    const late = payrollK401(doc.config.incomes, through, m.today, m.periods);
+    const put = { pretax: w.parts.pretax.putInCents - (late.deferral - late.roth + late.match), roth: w.parts.roth.putInCents - late.roth };
+    // New shares: all or none, so a side can't be forgotten
+    const given = sources.map(s => ({ ...s, raw: fields['sh_' + s.key].value.trim() })), typedAny = given.some(g => g.raw);
+    const bought = given.map(g => (g.raw ? parseShares(g.raw) : 0));
+    const shareError = !typedAny ? '' : bought.some(n => !Number.isFinite(n) || n < 0) ? 'Shares should be a number, like 0.512345.'
+      : given.some(g => !g.raw) ? `Enter the shares for ${two ? 'all three' : 'both'} (0 if there were none), or leave them blank.` : '';
+    // Without new ones, the shares you have still hold unless money has gone in since you gave them
+    const missed = priced ? payrollK401(doc.config.incomes, priced.through || priced.date, through, m.periods).deferral > 0 : false;
+    let shares = shareError || !accts.length || (!typedAny && (missed || fresh)) ? null
+      : Object.fromEntries(accts.map(x => [x.side, Math.round((have(x) + given.reduce((s, g, i) => s + (g.side === x.side ? bought[i] : 0), 0)) * 1e6) / 1e6]));
+    if (shares && !Object.values(shares).some(n => n > 0)) shares = null;
+    const total = shares ? Object.values(shares).reduce((s, x) => s + x, 0) : 0;
+    const parts = ok ? k401Split({ config: doc.config, snapshots: doc.snapshots, asOf: m.today, cents, through, shares: two ? shares : null }) : null;
+    const price = ok && total > 0 && cents > 0 ? cents / 100 / total : 0;
+    const jump = price && priced && Math.abs(price / priced.price - 1) > 0.15 ? price / priced.price - 1 : 0; // likely missing or mistyped shares
+    return { ok, kept, cents, isIn, through, put, shares, shareError, parts, price, jump, fund: accts.length ? normTicker(fields.fund.value) : '' };
+  }
+
+  function saveShares(r) {
+    for (const { a, side } of accts) {
+      if (fresh && !r.shares) a.holdings = [];
+      else if (r.shares) a.holdings = r.shares[side] > 0 ? [{ ...a.holdings[0], ticker: r.fund, shares: r.shares[side] }] : [];
+      else if (r.fund) a.holdings = a.holdings.map(h => ({ ...h, ticker: r.fund }));
+    }
+    if (!r.shares && held && r.fund && r.fund !== held.ticker) doc.tickerMeta[r.fund] = { ...doc.tickerMeta[held.ticker], ...doc.tickerMeta[r.fund] };
+    // The price goes with the shares; the fund pays no dividends to log, they're in its price
+    if (r.price) doc.tickerMeta[r.fund] = { divFreq: 'none', ...doc.tickerMeta[r.fund], manual: Math.round(r.price * 1e4) / 1e4 };
+  }
 }
+const both = p => p.pretax + p.roth;
 
 // ---------------------------------------------------------------- road to the goal
 const equityIds = m => m.buckets.filter(b => b.assetClass === 'equity').map(b => b.id);
@@ -368,7 +480,7 @@ function insightsCard(m) {
   const payroll = payrollK401(m.config.incomes, `${Number(year) - 1}-12-31`, m.today, m.periods);
   inYear += payroll.deferral + payroll.match;
   // Best fund by return since purchase (needs cost basis)
-  const eqAccounts = doc.accounts.filter(a => m.buckets.some(b => b.account === a.id && idSet.has(b.id)));
+  const eqAccounts = doc.accounts.filter(a => idSet.has(bucketFor(m, a)?.id));
   let best = null;
   const mix = new Map();
   for (const a of eqAccounts) {
@@ -427,12 +539,20 @@ function openGoalSheet() {
  * balances imported from your spreadsheet) and today's live value. Colors follow each account's bucket.
  */
 function accountValuesCard(m) {
-  const series = m.buckets.filter(b => b.account && doc.accounts.some(a => a.id === b.account)).map(b => {
-    const acct = doc.accounts.find(a => a.id === b.account);
-    const points = doc.history.filter(h => h.date < m.today && Number.isInteger(h.byBucket?.[b.id])).map(h => ({ x: h.date, y: h.byBucket[b.id] }));
-    const now = m.balances[b.id]?.cents;
+  const linked = m.buckets.flatMap(b => [b.account, b.rothAccount].map(id => ({ b, acct: id && doc.accounts.find(a => a.id === id) }))).filter(x => x.acct);
+  const series = linked.map(({ b, acct }) => {
+    const side = k401Side(acct);
+    // The daily history has one 401(k) total; each side's part of it follows what each was worth that day.
+    const part = (cents, date) => {
+      if (!side || side === 'all') return cents;
+      const { pretax, roth } = k401Split({ config: doc.config, snapshots: doc.snapshots, asOf: date, cents });
+      return side === 'roth' ? roth : pretax;
+    };
+    const points = doc.history.filter(h => h.date < m.today && Number.isInteger(h.byBucket?.[b.id])).map(h => ({ x: h.date, y: part(h.byBucket[b.id], h.date) }));
+    const total = m.balances[b.id]?.cents;
+    const now = side && side !== 'all' ? k401For(acct, m.today)?.valueCents ?? m.accountValues[acct.id].cents : total;
     if (Number.isInteger(now)) points.push({ x: m.today, y: now });
-    return { key: b.id, label: acct.name, color: bucketColor(b), points, endDot: m.today, now: now ?? 0 };
+    return { key: acct.id, label: acct.name, color: acctColor(acct, b), points, endDot: m.today, now: now ?? 0 };
   }).filter(s => s.points.some(p => p.y > 0));
   if (!series.length) return '';
   const dates = [...new Set(series.flatMap(s => s.points.map(p => p.x)))].sort();
@@ -1003,6 +1123,7 @@ function openCashSheet(acctId) {
 function openAccountSheet(m, acctId) {
   const a = acctId ? doc.accounts.find(x => x.id === acctId) : null;
   const linked = a ? m.buckets.find(b => b.account === a.id) : null;
+  const side = a && ['pretax', 'roth'].includes(k401Side(a)) ? k401Side(a) : null; // half of the 401(k): the plan fills it
   const sleeves = a?.targets?.length ? a.targets : [];
   const sleeveRow = (s, i) => `<div class="grid2" data-sleeve="${i}" style="grid-template-columns:1.2fr 1fr 64px;align-items:end;margin-bottom:8px">
       <label class="field mb0"><span>${i === 0 ? 'Funds' : ''}</span><input name="tk${i}" placeholder="VOO" value="${esc(s.tickers.join(', '))}" autocapitalize="characters"></label>
@@ -1011,13 +1132,13 @@ function openAccountSheet(m, acctId) {
     </div>`;
   const rowsN = Math.max(4, sleeves.length + 1);
   // Buckets without an account of their own whose money could be sitting in this one.
-  const carveable = m.buckets.filter(b => b.kind !== 'expense' && b.kind !== 'pretax' && !b.account);
+  const carveable = side ? [] : m.buckets.filter(b => b.kind !== 'expense' && b.kind !== 'pretax' && !b.account);
   openSheet({
     title: a ? a.name : 'New account', submitLabel: 'Save',
     body: `
       <label class="field"><span>Name</span><input name="name" maxlength="40" value="${esc(a?.name || '')}" placeholder="e.g. Fidelity"></label>
-      <label class="field"><span>Counts as bucket</span><select name="bucket"><option value="">Not linked (not in net worth)</option>${m.buckets.filter(b => b.kind !== 'expense').map(b => `<option value="${esc(b.id)}" ${linked?.id === b.id ? 'selected' : ''} ${b.account && b.account !== a?.id ? 'disabled' : ''}>${esc(b.label)}${b.account && b.account !== a?.id ? ' (linked elsewhere)' : ''}</option>`).join('')}</select>
-        <div class="hint">When linked and the account has holdings, its live value becomes that bucket’s balance.</div></label>
+      ${side ? `<p class="note">The ${side === 'roth' ? 'Roth' : 'traditional'} side of your 401(k). It fills in from ${side === 'roth' ? 'the Roth contributions' : 'the before-tax contributions and the match'} in your plan.</p>` : `<label class="field"><span>Counts as bucket</span><select name="bucket"><option value="">Not linked (not in net worth)</option>${m.buckets.filter(b => b.kind !== 'expense').map(b => `<option value="${esc(b.id)}" ${linked?.id === b.id ? 'selected' : ''} ${b.account && b.account !== a?.id ? 'disabled' : ''}>${esc(b.label)}${b.account && b.account !== a?.id ? ' (linked elsewhere)' : ''}</option>`).join('')}</select>
+        <div class="hint">When linked and the account has holdings, its live value becomes that bucket’s balance.</div></label>`}
       ${carveable.length ? `<div class="field"><span>This account also holds money for</span>
         ${carveable.map(b => `<label class="check" style="margin:2px 0 6px"><input type="checkbox" name="held_${esc(b.id)}" ${b.heldIn && b.heldIn === a?.id ? 'checked' : ''}> ${esc(b.label)}</label>`).join('')}
         <div class="hint">e.g. a travel fund kept in the same account. Its balance is taken out of this account’s bucket so nothing counts twice.</div></div>` : ''}
@@ -1025,7 +1146,7 @@ function openAccountSheet(m, acctId) {
       ${Array.from({ length: rowsN }, (_, i) => sleeveRow(sleeves[i] || { tickers: [], label: '', pct: '' }, i)).join('')}
       <p class="note">Several funds in one row share a target (e.g. “QQQ, QQQM”); new money goes to the last one listed. Percents should add to 100.</p>
       <p class="err" id="a-err"></p>
-      ${a ? `<button type="button" class="btn danger block mt16" id="a-del">${ICON.trash}Delete account</button>` : ''}`,
+      ${a && !side ? `<button type="button" class="btn danger block mt16" id="a-del">${ICON.trash}Delete account</button>` : ''}`,
     onMount: (root, sheet) => {
       $('#a-del', root)?.addEventListener('click', () => {
         if (!confirm(`Delete ${a.name} and its holdings?`)) return;
@@ -1056,6 +1177,7 @@ function openAccountSheet(m, acctId) {
       acct.name = name;
       acct.targets = targets;
       if (!a) doc.accounts.push(acct);
+      if (side) { save(); rerender(); return; }
       for (const b of doc.config.buckets) if (b.account === acct.id) delete b.account;
       if (f.bucket.value) doc.config.buckets.find(b => b.id === f.bucket.value).account = acct.id;
       for (const b of doc.config.buckets) {

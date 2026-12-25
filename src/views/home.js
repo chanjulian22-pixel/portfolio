@@ -128,7 +128,7 @@ function tiles(m) {
   });
   const runwayFrom = m.buckets.filter(b => b.assetClass === 'cash' && b.kind !== 'revolving').map(b => b.label).join(' + ');
   // Returns on the stock accounts (Roth, taxable, 401(k)) where cost basis, or the 401(k)’s value, is known
-  const equityAccts = m.buckets.filter(b => b.assetClass === 'equity' && b.account).map(b => doc.accounts.find(a => a.id === b.account)).filter(a => a && (a.holdings.length || k401For(a, m.today)));
+  const equityAccts = m.buckets.filter(b => b.assetClass === 'equity').flatMap(b => [b.account, b.rothAccount]).map(id => id && doc.accounts.find(a => a.id === id)).filter(a => a && (a.holdings.length || k401For(a, m.today)));
   const eqRets = equityAccts.map(a => returnsFor(a, m.today)).filter(r => r.known);
   const eqReturn = eqRets.reduce((s, r) => s + r.returnCents, 0);
   const investedNote = eqRets.length ? `${money(eqReturn, { whole: true, sign: true })} returns` : 'Roth, taxable & 401(k)';
