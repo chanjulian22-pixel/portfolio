@@ -22,6 +22,12 @@ export function payrollK401(incomes, afterDate, upToDate, periods = 24) {
   return { deferral, match };
 }
 
+/**
+ * The last day whose paychecks are inside a balance. Contributions take a few days to arrive, so a
+ * 401(k) value says which ones it has (`through`); any other balance has everything up to its own date.
+ */
+const covers = snap => snap.through || snap.date;
+
 function latestSnapshot(snapshots, bucketId, asOf) {
   let hit = null;
   for (const s of snapshots) {
@@ -33,7 +39,9 @@ function latestSnapshot(snapshots, bucketId, asOf) {
 
 /**
  * Balance of every asset bucket as of `asOf`.
- *  - A bucket linked to an investment account that has positions uses that account's live value.
+ *  - A bucket linked to an investment account that has positions uses that account's live value,
+ *    unless it's a 401(k) whose value you enter yourself (a snapshot with `through`) or whose fund has
+ *    no price, which would make it look empty.
  *  - Otherwise: the latest balance you entered + transfers logged since (+ payroll for the 401(k)),
  *    minus spending paid out of that bucket (e.g. a trip paid from the travel fund).
  */
@@ -44,11 +52,11 @@ export function bucketBalances({ config, snapshots = [], contributions = [], tra
   for (const b of config.buckets) {
     if (!isAsset(b)) continue;
     const live = b.account ? accountValues[b.account] : null;
-    if (live && live.hasPositions) {
+    const snap = latestSnapshot(snapshots, b.id, asOf);
+    if (live && live.hasPositions && !(b.kind === 'pretax' && (snap?.through || live.priced === false))) {
       liveBuckets.push(b);
       continue;
     }
-    const snap = latestSnapshot(snapshots, b.id, asOf);
     const since = snap ? snap.date : null;
     let cents = snap ? snap.cents : 0;
     let added = 0;
@@ -65,7 +73,7 @@ export function bucketBalances({ config, snapshots = [], contributions = [], tra
     if (b.kind === 'pretax') {
       // No balance entered yet: count every paycheck since the first salary on record.
       const firstIncome = config.incomes.map(i => i.from).sort()[0];
-      const k = payrollK401(config.incomes, since || (firstIncome ? addDays(firstIncome, -1) : asOf), asOf, periods);
+      const k = payrollK401(config.incomes, (snap && covers(snap)) || (firstIncome ? addDays(firstIncome, -1) : asOf), asOf, periods);
       payroll = k.deferral + k.match;
     }
     cents += added + payroll - spent;
@@ -91,6 +99,58 @@ export function bucketBalances({ config, snapshots = [], contributions = [], tra
     out[b.id] = { cents: live.cents + pending - carved, source: 'live', priced: live.priced, pendingCents: pending, carvedCents: carved, carvedFor: inside.map(x => x.id) };
   }
   return out;
+}
+
+/**
+ * The 401(k)'s two numbers: what paychecks put in (yours and the match) and what it's worth, which is
+ * the last value you entered plus what has gone in since.
+ *   putInCents  every contribution since your first salary, plus any balance from before the first one
+ *   known       there's a value to compare with, so the difference is a real gain or loss
+ *   entries     each value you entered, newest first, against what had gone in by then
+ * Returns null without a 401(k) bucket.
+ */
+export function k401Worth({ config, snapshots = [], asOf }) {
+  const bucket = config.buckets.find(b => b.kind === 'pretax');
+  if (!bucket) return null;
+  const periods = config.profile?.payPeriodsPerYear || 24;
+  const firstIncome = config.incomes.map(i => i.from).sort()[0];
+  const between = (after, to) => { const k = payrollK401(config.incomes, after, to, periods); return k.deferral + k.match; };
+  const paidIn = to => (firstIncome ? between(addDays(firstIncome, -1), to) : 0);
+  const mine = snapshots.filter(s => s.bucketId === bucket.id && s.date <= asOf).sort((a, b) => a.date.localeCompare(b.date) || (a.at || 0) - (b.at || 0));
+  const opening = mine[0] && paidIn(covers(mine[0])) === 0 ? mine[0] : null; // money from before Ledger's paychecks
+  const before = opening ? opening.cents : 0;
+  const snap = mine[mine.length - 1] || null;
+  const putInCents = before + paidIn(asOf);
+  const sinceCents = snap ? between(covers(snap), asOf) : 0;
+  const valueCents = snap ? snap.cents + sinceCents : putInCents;
+  const versus = (cents, put) => ({ putInCents: put, gainCents: cents - put, gainPct: put > 0 ? (cents - put) / put : 0 });
+  return {
+    bucketId: bucket.id, accountId: bucket.account || null, valueCents, sinceCents, ...versus(valueCents, putInCents),
+    known: !!snap && snap !== opening,
+    enteredByYou: !!snap?.through, // so it wins over holdings in the account
+    snap,
+    entries: mine.filter(s => s !== opening).map(s => ({ id: s.id, date: s.date, cents: s.cents, ...versus(s.cents, before + paidIn(covers(s))) })).reverse(),
+  };
+}
+
+/** A paycheck's 401(k) contribution, or 0. */
+const k401Paid = (config, date) => { const p = payFor(date, config.incomes, config.profile?.payPeriodsPerYear || 24); return p ? p.deferralCents + p.matchCents : 0; };
+
+/**
+ * The newest contribution that has had `waitDays` to arrive but isn't in a value you entered yet, so
+ * it's a good moment to enter one. Older ones don't pile up: one value covers them all.
+ */
+export function k401ValueDue({ config, snapshots = [], asOf, waitDays = 5 }) {
+  const w = k401Worth({ config, snapshots, asOf });
+  if (!w) return null;
+  const p = paydaysBetween(addDays(asOf, -45), addDays(asOf, -waitDays)).filter(x => k401Paid(config, x.date) > 0).pop();
+  return p && !(w.snap && covers(w.snap) >= p.date) ? { date: p.date, cents: k401Paid(config, p.date) } : null;
+}
+
+/** A contribution so recent it may not be in today's value yet: the one to ask about. */
+export function k401InTransit({ config, asOf, days = 7 }) {
+  const p = paydaysBetween(addDays(asOf, 1 - days), asOf).filter(x => k401Paid(config, x.date) > 0).pop();
+  return p ? { date: p.date, cents: k401Paid(config, p.date) } : null;
 }
 
 /** Contributions to a bucket in calendar `year` up to `asOf` (what counts toward an annual limit). */
