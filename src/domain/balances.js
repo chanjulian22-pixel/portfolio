@@ -3,10 +3,13 @@ import { payFor, isAsset } from './allocation.js';
 import { paydaysBetween, addDays, yearOf, iso } from './dates.js';
 import { taxYear } from './taxdata.js';
 
-/** 401(k) money payroll moved for paydays in (afterDate, upToDate]: employee deferral + employer match. */
+/**
+ * 401(k) money payroll moved for paydays in (afterDate, upToDate]: employee deferral (`roth` is the Roth
+ * part of it) + employer match. Past the annual limit the Roth part is cut first, as on the Plan tab.
+ */
 export function payrollK401(incomes, afterDate, upToDate, periods = 24) {
-  let deferral = 0, match = 0;
-  if (!afterDate || upToDate <= afterDate) return { deferral, match };
+  let deferral = 0, roth = 0, match = 0;
+  if (!afterDate || upToDate <= afterDate) return { deferral, roth, match };
   const ytdByYear = {};
   for (const p of paydaysBetween(addDays(afterDate, 1), upToDate)) {
     const pay = payFor(p.date, incomes, periods);
@@ -17,9 +20,10 @@ export function payrollK401(incomes, afterDate, upToDate, periods = 24) {
     const d = Math.max(0, Math.min(pay.deferralCents, limit - used));
     ytdByYear[y] = used + d;
     deferral += d;
+    roth += d - Math.min(d, pay.preTaxDeferralCents);
     match += Math.min(d, pay.matchCents);
   }
-  return { deferral, match };
+  return { deferral, roth, match };
 }
 
 /**
@@ -41,7 +45,8 @@ function latestSnapshot(snapshots, bucketId, asOf) {
  * Balance of every asset bucket as of `asOf`.
  *  - A bucket linked to an investment account that has positions uses that account's live value,
  *    unless it's a 401(k) whose value you enter yourself (a snapshot with `through`) or whose fund has
- *    no price, which would make it look empty.
+ *    no price, which would make it look empty. A 401(k) can have two accounts (`rothAccount` holds the
+ *    Roth part); one without positions counts at what your paychecks put in.
  *  - Otherwise: the latest balance you entered + transfers logged since (+ payroll for the 401(k)),
  *    minus spending paid out of that bucket (e.g. a trip paid from the travel fund).
  */
@@ -51,10 +56,15 @@ export function bucketBalances({ config, snapshots = [], contributions = [], tra
   const periods = config.profile?.payPeriodsPerYear || 24;
   for (const b of config.buckets) {
     if (!isAsset(b)) continue;
-    const live = b.account ? accountValues[b.account] : null;
+    const linked = [b.account, b.rothAccount].map(id => id && accountValues[id]).filter(v => v?.hasPositions);
+    const live = linked.length ? { cents: linked.reduce((a, v) => a + v.cents, 0), priced: linked.every(v => v.priced !== false) } : null;
     const snap = latestSnapshot(snapshots, b.id, asOf);
-    if (live && live.hasPositions && !(b.kind === 'pretax' && (snap?.through || live.priced === false))) {
-      liveBuckets.push(b);
+    if (live && !(b.kind === 'pretax' && (snap?.through || !live.priced))) {
+      if (b.rothAccount) {
+        const { parts } = k401Worth({ config, snapshots, asOf });
+        for (const [id, part] of [[b.account, parts.pretax], [b.rothAccount, parts.roth]]) if (!accountValues[id]?.hasPositions) live.cents += part.valueCents;
+      }
+      liveBuckets.push({ b, live });
       continue;
     }
     const since = snap ? snap.date : null;
@@ -89,8 +99,7 @@ export function bucketBalances({ config, snapshots = [], contributions = [], tra
   // the same brokerage account). Those buckets keep their own ledger balance, and the account's
   // bucket gets what's left, so nothing is counted twice.
   // Transfers marked as sent but not yet logged as buys are in the account as uninvested cash.
-  for (const b of liveBuckets) {
-    const live = accountValues[b.account];
+  for (const { b, live } of liveBuckets) {
     const inAccount = new Set(config.buckets.filter(x => x.account === b.account || x.heldIn === b.account).map(x => x.id));
     let pending = 0;
     for (const c of contributions) if (c.pendingBuy && inAccount.has(c.bucketId) && c.date <= asOf) pending += c.cents;
@@ -101,12 +110,20 @@ export function bucketBalances({ config, snapshots = [], contributions = [], tra
   return out;
 }
 
+/** Payroll 401(k) money by side. The match is before-tax money, so it's on the traditional side. */
+const sides = k => ({ pretax: k.deferral - k.roth + k.match, roth: k.roth });
+const both = p => p.pretax + p.roth;
+
 /**
  * The 401(k)'s two numbers: what paychecks put in (yours and the match) and what it's worth, which is
  * the last value you entered plus what has gone in since.
  *   putInCents  every contribution since your first salary, plus any balance from before the first one
  *   known       there's a value to compare with, so the difference is a real gain or loss
  *   entries     each value you entered, newest first, against what had gone in by then
+ *   parts       the same numbers for each side: `pretax` (traditional: before-tax money and the match)
+ *               and `roth`. They add up to the whole. `baseCents` is the side's share of the last value
+ * A value can say how much of it is Roth (`snap.roth`). One that doesn't is split by what had gone into
+ * each side, which is exact while both are in the same fund.
  * Returns null without a 401(k) bucket.
  */
 export function k401Worth({ config, snapshots = [], asOf }) {
@@ -114,23 +131,44 @@ export function k401Worth({ config, snapshots = [], asOf }) {
   if (!bucket) return null;
   const periods = config.profile?.payPeriodsPerYear || 24;
   const firstIncome = config.incomes.map(i => i.from).sort()[0];
-  const between = (after, to) => { const k = payrollK401(config.incomes, after, to, periods); return k.deferral + k.match; };
-  const paidIn = to => (firstIncome ? between(addDays(firstIncome, -1), to) : 0);
+  const between = (after, to) => sides(payrollK401(config.incomes, after, to, periods));
+  const paidIn = to => (firstIncome ? between(addDays(firstIncome, -1), to) : { pretax: 0, roth: 0 });
   const mine = snapshots.filter(s => s.bucketId === bucket.id && s.date <= asOf).sort((a, b) => a.date.localeCompare(b.date) || (a.at || 0) - (b.at || 0));
-  const opening = mine[0] && paidIn(covers(mine[0])) === 0 ? mine[0] : null; // money from before Ledger's paychecks
-  const before = opening ? opening.cents : 0;
+  const opening = mine[0] && both(paidIn(covers(mine[0]))) === 0 ? mine[0] : null; // money from before Ledger's paychecks
+  const rothIn = s => Math.max(0, Math.min(s.cents, s.roth || 0));
+  const before = opening ? { pretax: opening.cents - rothIn(opening), roth: rothIn(opening) } : { pretax: 0, roth: 0 };
+  const putBy = to => { const p = paidIn(to); return { pretax: before.pretax + p.pretax, roth: before.roth + p.roth }; };
+  const split = s => {
+    const put = putBy(covers(s));
+    const roth = Number.isInteger(s.roth) ? rothIn(s) : both(put) > 0 ? Math.round(s.cents * put.roth / both(put)) : 0;
+    return { pretax: s.cents - roth, roth };
+  };
   const snap = mine[mine.length - 1] || null;
-  const putInCents = before + paidIn(asOf);
-  const sinceCents = snap ? between(covers(snap), asOf) : 0;
-  const valueCents = snap ? snap.cents + sinceCents : putInCents;
+  const put = putBy(asOf), since = snap ? between(covers(snap), asOf) : { pretax: 0, roth: 0 }, base = snap ? split(snap) : put;
+  const putInCents = both(put), sinceCents = both(since);
+  const valueCents = both(base) + sinceCents;
   const versus = (cents, put) => ({ putInCents: put, gainCents: cents - put, gainPct: put > 0 ? (cents - put) / put : 0 });
+  const side = k => ({ valueCents: base[k] + since[k], baseCents: base[k], sinceCents: since[k], ...versus(base[k] + since[k], put[k]) });
   return {
-    bucketId: bucket.id, accountId: bucket.account || null, valueCents, sinceCents, ...versus(valueCents, putInCents),
+    bucketId: bucket.id, accountId: bucket.account || null, rothAccountId: bucket.rothAccount || null,
+    parts: { pretax: side('pretax'), roth: side('roth') }, valueCents, baseCents: both(base), sinceCents, ...versus(valueCents, putInCents),
     known: !!snap && snap !== opening,
     enteredByYou: !!snap?.through, // so it wins over holdings in the account
     snap,
-    entries: mine.filter(s => s !== opening).map(s => ({ id: s.id, date: s.date, cents: s.cents, ...versus(s.cents, before + paidIn(covers(s))) })).reverse(),
+    entries: mine.filter(s => s !== opening).map(s => ({ id: s.id, date: s.date, cents: s.cents, ...versus(s.cents, both(putBy(covers(s)))) })).reverse(),
   };
+}
+
+/**
+ * How a new total divides between the two sides: by the shares you own of each when you gave them,
+ * otherwise in proportion to what each was worth by the last day the total covers (`through`).
+ */
+export function k401Split({ config, snapshots = [], asOf, cents, through = asOf, shares = null }) {
+  const w = k401Worth({ config, snapshots, asOf });
+  const late = sides(payrollK401(config.incomes, through, asOf, config.profile?.payPeriodsPerYear || 24)); // not in the total yet
+  const by = shares || { pretax: Math.max(0, w.parts.pretax.valueCents - late.pretax), roth: Math.max(0, w.parts.roth.valueCents - late.roth) };
+  const roth = both(by) > 0 ? Math.round(cents * by.roth / both(by)) : 0;
+  return { pretax: cents - roth, roth };
 }
 
 /** A paycheck's 401(k) contribution, or 0. */

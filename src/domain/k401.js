@@ -29,6 +29,11 @@ export function cleanK401(list) {
   return [...out.values()].sort(byFrom);
 }
 
+/** Whether any salary puts Roth money in: by its percentages, its pay stub, or an edit. */
+export const paysRoth = incomes => incomes.some(i => i.rothDeferralRate > 0
+  || (i.stub?.lines || []).some(l => l.k401 === 'roth' && l.cents > 0)
+  || cleanK401(i.k401).some(e => e.roth > 0));
+
 /** The entry in effect for the paycheck on `date`: a one-off for that day, else the latest ongoing one. */
 export function k401On(income, date) {
   const list = cleanK401(income?.k401);
