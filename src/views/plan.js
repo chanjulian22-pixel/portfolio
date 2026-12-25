@@ -11,7 +11,8 @@ import { setTakeHome, clearTakeHome } from '../domain/takehome.js';
 import { movable, planMove, addMove, removeMove } from '../domain/moves.js';
 import { monthlyBudget } from '../domain/spending.js';
 import { bucketColor, notice, statusPill } from './common.js';
-import { liveAccountFor, openBuySheet, removeContribution, addSent } from './invest.js';
+import { liveAccountFor, openBuySheet, removeContribution, addSent, openK401ValueSheet } from './invest.js';
+import { k401Worth } from '../domain/balances.js';
 import { model } from '../model.js';
 
 // The paycheck you picked. Kept for this visit only, so each launch opens on the next paycheck.
@@ -274,7 +275,18 @@ function k401Card(m, sel, plan, pay) {
       </div>
       <div class="mt12">${meter(ytd / limit, { color: bucketColor(k), thin: true })}</div>
       <div class="meter-legend"><span>${money(ytd, { whole: true })} deferred in ${yearOf(m.today)}</span><span>limit ${money(limit, { whole: true })}</span></div>
+      ${worthRow(m, k)}
     </div>`;
+}
+
+/** What the account is worth, next to what goes in, so the two aren't mixed up. */
+function worthRow(m, k) {
+  const w = k && k401Worth({ config: m.config, snapshots: doc.snapshots, asOf: m.today });
+  if (!w || (m.balances[k.id]?.source === 'live' && m.balances[k.id].priced)) return '';
+  return `<div class="between mt12" style="border-top:1px solid var(--hairline);padding-top:12px"><span style="min-width:0">${w.known
+    ? `<strong style="font-weight:620">Worth ${money(w.valueCents)}</strong><span class="small" style="display:block"><span class="${w.gainCents >= 0 ? 'good' : 'bad'}">${money(w.gainCents, { sign: true })} (${pct(w.gainPct, 1, { sign: true })})</span> <span class="muted">on ${money(w.putInCents)} put in</span></span>`
+    : '<strong style="font-weight:620">What’s it worth now?</strong><span class="small muted" style="display:block">Entered separately from what goes in</span>'}</span>
+    <button class="btn small" style="flex:none" data-action="k401-value">${w.known ? 'Update' : 'Enter value'}</button></div>`;
 }
 
 /**
@@ -301,6 +313,7 @@ export function openK401Sheet(m, date, { onSaved } = {}) {
   openSheet({
     title: '401(k) contributions', submitLabel: 'Save',
     body: `
+      <p class="note" style="margin:4px 4px 12px">What goes in from each paycheck, not what the account is worth now. <button type="button" class="link" id="k-worth" style="display:inline;font-size:inherit;color:var(--ink);text-decoration:underline">Enter its value instead</button></p>
       <div class="seg" id="k-unit" style="margin:4px 0 14px"><button type="button" data-unit-pick="cents">$ per paycheck</button><button type="button" data-unit-pick="rate">% of pay</button></div>
       <div class="grid2">${label('pretax', 'Before tax')}${label('roth', 'Roth')}</div>
       ${label('match', 'Employer match')}
@@ -359,6 +372,7 @@ export function openK401Sheet(m, date, { onSaved } = {}) {
           sync();
         }
       });
+      $('#k-worth', root).addEventListener('click', () => { sheet.close(); openK401ValueSheet(model()); });
       $('#k-clear', root)?.addEventListener('click', () => {
         doc.config.incomes = clearK401(doc.config.incomes, date);
         save(); sheet.close(); toast('401(k) edit removed');

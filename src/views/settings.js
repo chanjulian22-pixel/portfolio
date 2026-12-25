@@ -489,6 +489,7 @@ function openPhase(m, id, copyFrom = null) {
 
 // ---------------------------------------------------------------- balances
 function openBalances(m) {
+  const byValue = b => b.kind === 'pretax' && !(m.balances[b.id]?.source === 'live' && m.balances[b.id].priced); // has its own sheet
   const list = m.buckets.filter(b => isAsset(b));
   openSheet({
     title: 'Update balances', submitLabel: 'Save',
@@ -497,8 +498,8 @@ function openBalances(m) {
         const bal = m.balances[b.id];
         const live = bal?.source === 'live';
         return `<label class="field"><span class="row-flex" style="gap:8px"><span class="dot" style="background:${bucketColor(b)}"></span>${esc(b.label)}</span>
-          ${live ? `<div class="input" style="display:flex;align-items:center;color:var(--muted)">${money(bal.cents, { mask: false })} · live</div>` : `<input name="b_${esc(b.id)}" inputmode="decimal" placeholder="${dollars(bal?.cents ?? 0)}" data-current="${bal?.cents ?? 0}">`}
-          ${!live && bal?.snapshotDate ? `<div class="hint">Last entered ${esc(fmtDate(bal.snapshotDate, { year: true }))}: ${money(bal.snapshotCents, { mask: false })}${bal.addedCents ? ` · ${money(bal.addedCents, { sign: true, mask: false })} since` : ''}</div>` : ''}</label>`;
+          ${byValue(b) ? `<button type="button" class="input" data-action="k401-value" style="display:flex;align-items:center;justify-content:space-between;width:100%"><span>${money(bal?.cents ?? 0, { mask: false })}</span><span class="small muted">Update value ›</span></button>` : live ? `<div class="input" style="display:flex;align-items:center;color:var(--muted)">${money(bal.cents, { mask: false })} · live</div>` : `<input name="b_${esc(b.id)}" inputmode="decimal" placeholder="${dollars(bal?.cents ?? 0)}" data-current="${bal?.cents ?? 0}">`}
+          ${!live && !byValue(b) && bal?.snapshotDate ? `<div class="hint">Last entered ${esc(fmtDate(bal.snapshotDate, { year: true }))}: ${money(bal.snapshotCents, { mask: false })}${bal.addedCents ? ` · ${money(bal.addedCents, { sign: true, mask: false })} since` : ''}</div>` : ''}</label>`;
       }).join('')}</div>
       <p class="note">Leave a field empty to keep the current figure. Transfers you mark as sent in Plan are added on top of the last balance you enter.</p>`,
     onSubmit: form => {

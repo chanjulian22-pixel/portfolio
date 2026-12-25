@@ -4,10 +4,11 @@ import { money, compact, fmtDate, fmtMonth, relDays, esc, ICON, $ } from '../ui.
 import { daysBetween, monthKey, parts, paydaysInMonth, addDays, addMonths, daysInMonth } from '../domain/dates.js';
 import { isAsset } from '../domain/allocation.js';
 import { txRow, sortTx, notice, bucketColor, deltaHtml } from './common.js';
-import { dividendCheck, pendingBuys, returnsFor } from './invest.js';
+import { dividendCheck, pendingBuys, returnsFor, k401For } from './invest.js';
 import { outstandingWork } from '../domain/spending.js';
 import { cardAlerts, payBar } from './cards.js';
 import { k401Changed } from './plan.js';
+import { k401ValueDue } from '../domain/balances.js';
 
 export function homeView(m) {
   if (!m.hasData) return { title: 'Ledger', html: onboarding() };
@@ -126,8 +127,8 @@ function tiles(m) {
     return `<button class="tile" data-tab="goals" style="text-align:left"><div class="tile-label"><span class="dot" style="background:${bucketColor(b)}"></span>${esc(b.label)}</div><div class="tile-value">${money(bal, { whole: true })}</div><div class="tile-note">${esc(note)}</div></button>`;
   });
   const runwayFrom = m.buckets.filter(b => b.assetClass === 'cash' && b.kind !== 'revolving').map(b => b.label).join(' + ');
-  // Returns on the stock accounts (Roth, taxable, 401(k)) where cost basis is known
-  const equityAccts = m.buckets.filter(b => b.assetClass === 'equity' && b.account).map(b => doc.accounts.find(a => a.id === b.account)).filter(a => a?.holdings.length);
+  // Returns on the stock accounts (Roth, taxable, 401(k)) where cost basis, or the 401(k)’s value, is known
+  const equityAccts = m.buckets.filter(b => b.assetClass === 'equity' && b.account).map(b => doc.accounts.find(a => a.id === b.account)).filter(a => a && (a.holdings.length || k401For(a, m.today)));
   const eqRets = equityAccts.map(a => returnsFor(a, m.today)).filter(r => r.known);
   const eqReturn = eqRets.reduce((s, r) => s + r.returnCents, 0);
   const investedNote = eqRets.length ? `${money(eqReturn, { whole: true, sign: true })} returns` : 'Roth, taxable & 401(k)';
@@ -194,6 +195,12 @@ export function alerts(m) {
   if (owed.items.length) out.push({ icon: ICON.bank, text: `<strong>Work owes you ${money(owed.cents)}</strong> for ${owed.items.length} expense${owed.items.length > 1 ? 's' : ''}, the oldest from ${esc(fmtDate(owed.oldest))}.`, action: '<button class="btn small" data-action="work-reimbursed">Mark reimbursed</button>' });
   const waiting = doc.accounts.flatMap(a => pendingBuys(a.id).map(c => ({ a, c })));
   if (waiting.length) out.push({ icon: ICON.invest, text: `${waiting.length} transfer${waiting.length > 1 ? 's' : ''} waiting to be logged as a buy (${esc(waiting.map(w => `${w.a.name} ${money(w.c.cents)}`).join(', '))}).`, action: '<button class="btn small" data-tab="invest">Open Invest</button>' });
+  const due = k401ValueDue({ config: m.config, snapshots: doc.snapshots, asOf: m.today });
+  const k401 = due && m.balances[m.buckets.find(b => b.kind === 'pretax')?.id];
+  if (due && !doc.dismissed.includes(`k401:${due.date}`) && !(k401?.source === 'live' && k401.priced)) {
+    out.push({ icon: ICON.invest, text: `<strong>What’s your 401(k) worth?</strong> Your ${esc(fmtDate(due.date))} contribution of ${money(due.cents)} should be invested by now.`,
+      action: `<button class="btn small primary" data-action="k401-value">Enter value</button> <button class="btn small" data-action="dismiss-todo" data-id="k401:${due.date}">Skip</button>` });
+  }
   for (const e of m.phaseErrors) out.push({ tone: 'bad', icon: ICON.alert, text: `Plan problem: ${esc(e)}`, action: '<button class="btn small" data-action="edit-phases">Fix plan</button>' });
   for (const u of m.unsent) {
     const text = u.partial === u.open

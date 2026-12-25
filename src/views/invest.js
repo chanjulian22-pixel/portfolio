@@ -1,14 +1,14 @@
 import { doc, ui, saveUi, save, newId } from '../store.js';
 import { meter, stackBar, chart } from '../charts.js';
 import { money, compact, shares, pct, fmtDate, fmtMonth, timeAgo, esc, ICON, openSheet, toast, todayISO, $ } from '../ui.js';
-import { priceOf, prices } from '../prices.js';
+import { priceOf, prices, accountValue } from '../prices.js';
 import { rebalance, sleeveWeights } from '../domain/rebalance.js';
 import { dividendsInYear, dividendCheckMonth, divFreq, fundsDue, DEFAULT_DIV_FREQ } from '../domain/dividends.js';
 import { applyBuys, undoBuys, applyDividend, undoDividend, accountReturns } from '../domain/holdings.js';
 import { parseCents } from '../domain/money.js';
 import { addMonths, addDays, monthsBetween, monthEnd } from '../domain/dates.js';
 import { openLines } from '../domain/paychecks.js';
-import { payrollK401 } from '../domain/balances.js';
+import { payrollK401, k401Worth, k401InTransit } from '../domain/balances.js';
 import { bucketColor, notice } from './common.js';
 
 const normTicker = t => { const s = String(t ?? '').trim().toUpperCase().replace(/\s+/g, ''); return /^[A-Z0-9][A-Z0-9.\-]{0,14}$/.test(s) ? s : ''; };
@@ -55,8 +55,20 @@ export const pendingBuys = acctId => doc.contributions
   .filter(c => c.pendingBuy && liveAccountFor(c.bucketId)?.id === acctId)
   .sort((x, y) => x.date.localeCompare(y.date));
 
-/** Your money vs. returns for an account (needs a price and cost basis for every fund). */
+/**
+ * The 401(k)'s put in / worth numbers, when `a` is the account it's in and they come from paychecks and
+ * the values you enter rather than from holdings with prices.
+ */
+export function k401For(a, today) {
+  const w = k401Worth({ config: doc.config, snapshots: doc.snapshots, asOf: today });
+  return w && w.accountId === a.id && (w.enteredByYou || (!a.holdings.length && !a.cash) || !accountValue(a, doc.tickerMeta).priced) ? w : null;
+}
+const hasReturns = (a, today) => (k401For(a, today) ? k401For(a, today).known : a.holdings.length > 0);
+
+/** Your money vs. returns for an account (needs a price and cost basis for every fund, or a 401(k) value you entered). */
 export function returnsFor(a, today) {
+  const w = k401For(a, today);
+  if (w) return { known: w.known, valueCents: w.valueCents, investedCents: w.putInCents, gainCents: w.gainCents, returnCents: w.gainCents, returnPct: w.gainPct, incomeCents: 0 };
   const positions = a.holdings.filter(h => h.shares > 0).map(h => {
     const p = priceOf(h.ticker, doc.tickerMeta);
     return { ticker: h.ticker, valueCents: p ? Math.round(h.shares * p.cents) : NaN, costCents: h.costCents };
@@ -96,7 +108,7 @@ export function investView(m) {
   const year = Number(m.today.slice(0, 4));
   const divYear = dividendsInYear(doc.dividends, year);
   // Put in vs returns, across every account where it's known
-  const rets = doc.accounts.filter(a => a.holdings.length).map(a => returnsFor(a, m.today));
+  const rets = doc.accounts.filter(a => hasReturns(a, m.today)).map(a => returnsFor(a, m.today));
   const knownRets = rets.filter(r => r.known);
   const totIn = knownRets.reduce((s, r) => s + r.investedCents, 0);
   const totRet = knownRets.reduce((s, r) => s + r.returnCents, 0);
@@ -111,7 +123,7 @@ export function investView(m) {
   html += insightsCard(m);
   html += accountValuesCard(m);
   if (knownRets.length) {
-    const byAcct = doc.accounts.filter(a => a.holdings.length).map(a => ({ a, r: returnsFor(a, m.today) })).filter(x => x.r.known);
+    const byAcct = doc.accounts.filter(a => hasReturns(a, m.today)).map(a => ({ a, r: returnsFor(a, m.today) })).filter(x => x.r.known);
     html += `<div class="card">
       <div class="card-h"><h2>Your money vs. returns</h2><span class="small muted">${knownRets.length < rets.length ? `${knownRets.length} of ${rets.length} accounts` : 'all accounts'}</span></div>
       <div class="tiles" style="margin-bottom:4px">
@@ -138,7 +150,8 @@ export function investView(m) {
 
 function accountCard(m, a, v, bucket) {
   const bal = bucket ? m.balances[bucket.id] : null;
-  const usesLive = v.hasPositions;
+  const k401 = k401For(a, m.today);
+  const usesLive = v.hasPositions && !k401;
   const pending = pendingBuys(a.id);
   const pendingTotal = pending.filter(c => c.date <= m.today).reduce((s, c) => s + c.cents, 0); // same rule as net worth
   const value = usesLive ? v.cents + pendingTotal : bal?.cents ?? 0;
@@ -159,9 +172,9 @@ function accountCard(m, a, v, bucket) {
     <div style="padding:0 18px 6px">
       <div class="between" style="align-items:flex-end"><div class="big">${money(value)}</div>
         ${usesLive && v.dayCents ? `<span class="delta ${v.dayCents >= 0 ? 'good' : 'bad'} small">${v.dayCents >= 0 ? ICON.up : ICON.down}${money(Math.abs(v.dayCents))}</span>` : ''}</div>
-      <div class="small muted">${usesLive ? (bucket ? `Live value · counts as ${esc(bucket.label)}${bal?.carvedCents ? ` (${money(bal.cents)} after ${money(bal.carvedCents)} for ${esc(bal.carvedFor.map(id => m.bucketById[id]?.label).join(', '))})` : ''}` : 'Live value · not linked to a bucket, so not in net worth') : bal ? (bal.source === 'none' ? 'No balance yet — add holdings for a live value' : `From your last balance${bal.snapshotDate ? ` (${esc(fmtDate(bal.snapshotDate))})` : ''} + transfers since — add holdings for a live value`) : 'Add holdings to value this account'}</div>
+      <div class="small muted">${k401 ? k401Line(k401) : usesLive ? (bucket ? `Live value · counts as ${esc(bucket.label)}${bal?.carvedCents ? ` (${money(bal.cents)} after ${money(bal.carvedCents)} for ${esc(bal.carvedFor.map(id => m.bucketById[id]?.label).join(', '))})` : ''}` : 'Live value · not linked to a bucket, so not in net worth') : bal ? (bal.source === 'none' ? 'No balance yet — add holdings for a live value' : `From your last balance${bal.snapshotDate ? ` (${esc(fmtDate(bal.snapshotDate))})` : ''} + transfers since — add holdings for a live value`) : 'Add holdings to value this account'}</div>
       ${limitLine}
-      ${rows.length ? returnsBlock(m, a) : ''}
+      ${k401 ? k401Block(k401) : rows.length ? returnsBlock(m, a) : ''}
     </div>`;
   if (rows.length) {
     html += `<div class="rows plain" style="margin:0">${rows.map(({ h, p, value: hv }) => {
@@ -182,7 +195,8 @@ function accountCard(m, a, v, bucket) {
     ${historyRow(m, a)}
     </div>`;
   }
-  html += rows.length
+  if (k401) html += `<div style="padding:8px 18px 12px;display:flex;gap:8px"><button class="btn small${k401.known ? '' : ' primary'}" data-action="k401-value">${k401.known ? 'Update value' : 'Enter its value'}</button>${k401.known || rows.length ? '' : `<button class="btn small" data-action="add-holding" data-acct="${esc(a.id)}">${ICON.plus}Holding</button>`}</div>`;
+  else html += rows.length
     ? `<div style="padding:8px 18px 12px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn small" data-action="log-buy" data-acct="${esc(a.id)}">${ICON.plus}Buy</button><button class="btn small" data-action="log-dividend" data-acct="${esc(a.id)}">${ICON.plus}Dividend</button><button class="btn small" data-action="add-holding" data-acct="${esc(a.id)}">${ICON.plus}Fund</button></div>`
     : `<div style="padding:8px 18px 12px;display:flex;gap:8px"><button class="btn small" data-action="add-holding" data-acct="${esc(a.id)}">${ICON.plus}Holding</button>${a.cash ? '' : `<button class="btn small" data-action="edit-cash" data-acct="${esc(a.id)}">${ICON.plus}Cash</button>`}</div>`;
 
@@ -200,6 +214,88 @@ function accountCard(m, a, v, bucket) {
     </div>`;
   }
   return html + '</div>';
+}
+
+// ---------------------------------------------------------------- 401(k): put in vs. worth
+const gainText = w => `<span class="${w.gainCents >= 0 ? 'good' : 'bad'}">${money(w.gainCents, { sign: true })} (${pct(w.gainPct, 2, { sign: true })})</span>`;
+
+function k401Line(w) {
+  if (!w.known) return w.putInCents ? 'What your paychecks have put in. Enter what it’s worth to see your gain.' : 'Fills in from your paychecks.';
+  return w.sinceCents ? `${money(w.snap.cents)} on ${esc(fmtDate(w.snap.date))} + ${money(w.sinceCents)} put in since` : `Worth this on ${esc(fmtDate(w.snap.date))}`;
+}
+
+function k401Block(w) {
+  if (!w.known) return '';
+  return `<div class="mt12">${splitBar(w.putInCents, w.gainCents)}
+    <div class="meter-legend"><span class="row-flex" style="gap:6px"><span class="dot" style="background:var(--s1)"></span>Put in ${money(w.putInCents)}</span>
+      <span class="row-flex" style="gap:6px;font-weight:600"><span class="dot" style="background:var(--s3)"></span>${gainText(w)}</span></div>
+    <div class="small muted mt8">Put in is your contributions and the match, from your paychecks.</div>
+  </div>`;
+}
+
+/**
+ * Enter what the 401(k) is worth now. What you put in is never typed here: it comes from your
+ * paychecks, and the difference is the gain. A contribution that hasn't arrived yet stays on top.
+ */
+export function openK401ValueSheet(m) {
+  const w = k401Worth({ config: doc.config, snapshots: doc.snapshots, asOf: m.today });
+  if (!w) return;
+  const recent = k401InTransit({ config: doc.config, asOf: m.today });
+  const plain = c => money(c, { mask: false });
+  const row = e => `<div class="row"><span class="row-main"><span class="row-title" style="display:block">${esc(fmtDate(e.date, { year: true }))}</span><span class="row-sub" style="display:block">${plain(e.putInCents)} put in</span></span>
+    <span class="row-end"><span class="v" style="display:block">${plain(e.cents)}</span><span class="s" style="display:block;color:var(--${e.gainCents >= 0 ? 'good' : 'bad'})">${money(e.gainCents, { sign: true, mask: false })} (${pct(e.gainPct, 1, { sign: true })})</span></span>
+    <button type="button" class="icon-btn" data-del="${esc(e.id)}" aria-label="Delete the ${esc(fmtDate(e.date))} value" style="width:32px;height:32px;color:var(--muted)">${ICON.x}</button></div>`;
+  openSheet({
+    title: '401(k) value', submitLabel: 'Save',
+    body: `
+      <label class="field"><span>What the whole account is worth today ($)</span><input name="value" inputmode="decimal" autocomplete="off" placeholder="${(w.valueCents / 100).toFixed(2)}"></label>
+      ${recent ? `<div class="group-h" style="margin-top:4px">Is the ${esc(fmtDate(recent.date))} contribution in it yet?</div>
+      <div class="seg" id="v-in"><button type="button" data-in="1">Yes</button><button type="button" data-in="0">Not yet</button></div>
+      <p class="note" id="v-in-hint" style="margin:8px 4px 14px"></p>` : ''}
+      <div class="card" style="padding:14px 16px">
+        <div class="between"><span class="small muted">You and the match put in</span><strong id="v-put">—</strong></div>
+        <div class="between mt8"><span class="small muted">Gain or loss</span><strong id="v-gain">—</strong></div>
+      </div>
+      <p class="err" id="v-err"></p>
+      <p class="note">What you put in comes from your paychecks. If the percentage doesn’t match your 401(k) site, check the amounts under Plan → 401(k) → Edit.</p>
+      ${w.entries.length ? `<div class="group-h">Values you entered</div><div class="card flush"><div class="rows plain" style="margin:0">${w.entries.slice(0, 12).map(row).join('')}</div></div>` : ''}`,
+    onMount: (root, sheet) => {
+      const f = sheet.form.elements;
+      let picked = null; // until you say, guess from which total the value is closer to
+      const sync = () => {
+        const cents = parseCents(f.value.value);
+        const ok = Number.isFinite(cents) && cents >= 0 && f.value.value.trim() !== '';
+        const isIn = !recent || (picked ?? (!ok || Math.abs(cents - w.valueCents) <= Math.abs(cents - (w.valueCents - recent.cents))));
+        sheet.form.dataset.in = isIn ? '1' : '0';
+        root.querySelectorAll('[data-in]').forEach(b => b.classList.toggle('on', (b.dataset.in === '1') === isIn));
+        if (recent) $('#v-in-hint', root).textContent = isIn ? 'The value already counts it.' : `Ledger adds its ${plain(recent.cents)} on top until your next value.`;
+        const put = w.putInCents - (isIn ? 0 : recent.cents), gain = cents - put;
+        $('#v-put', root).textContent = plain(put);
+        $('#v-gain', root).textContent = ok ? `${money(gain, { sign: true, mask: false })}${put > 0 ? ` (${pct(gain / put, 2, { sign: true })})` : ''}` : '—';
+        $('#v-gain', root).className = !ok ? '' : gain >= 0 ? 'good' : 'bad';
+        $('#v-err', root).textContent = '';
+      };
+      root.addEventListener('input', sync);
+      root.addEventListener('click', e => {
+        const v = e.target.closest('[data-in]')?.dataset.in;
+        if (v != null && e.target.closest('#v-in')) { picked = v === '1'; sync(); }
+        const del = e.target.closest('[data-del]')?.dataset.del;
+        if (del && confirm('Delete this value?')) {
+          doc.snapshots = doc.snapshots.filter(s => s.id !== del);
+          save(); sheet.close(); toast('Value deleted'); rerender();
+        }
+      });
+      sync();
+    },
+    onSubmit: form => {
+      const raw = form.elements.value.value.trim(), cents = parseCents(raw);
+      if (!raw || !Number.isFinite(cents) || cents < 0) { $('#v-err', form).textContent = 'Enter the account’s total from your 401(k) site.'; return false; }
+      const through = recent && form.dataset.in === '0' ? addDays(recent.date, -1) : m.today;
+      doc.snapshots = doc.snapshots.filter(s => !(s.bucketId === w.bucketId && s.date === m.today && s.through)); // one a day: the last one wins
+      doc.snapshots.push({ id: newId('s'), bucketId: w.bucketId, date: m.today, cents, through, at: Date.now() });
+      save(); toast('401(k) value saved'); rerender();
+    },
+  });
 }
 
 // ---------------------------------------------------------------- road to the goal
@@ -404,7 +500,7 @@ function historyChart(m, totIn, totRet, complete) {
 
 /** Totals for the daily history point (only when every account's cost basis is known, so it's consistent). */
 export function investmentTotals(today) {
-  const rets = doc.accounts.filter(a => a.holdings.length).map(a => returnsFor(a, today));
+  const rets = doc.accounts.filter(a => hasReturns(a, today)).map(a => returnsFor(a, today));
   if (!rets.length || rets.some(r => !r.known)) return null;
   return { invIn: rets.reduce((s, r) => s + r.investedCents, 0), invRet: rets.reduce((s, r) => s + r.returnCents, 0) };
 }
@@ -974,6 +1070,7 @@ function openAccountSheet(m, acctId) {
 }
 
 export const investActions = {
+  'k401-value': (el, m) => openK401ValueSheet(m),
   'cost-basis': (el, m) => openCostSheet(m, el.dataset.acct),
   'edit-invest-goal': () => openGoalSheet(),
   'log-buy': (el, m) => openBuySheet(m, el.dataset.acct, el.dataset.contrib || null),
