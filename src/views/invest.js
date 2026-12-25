@@ -9,6 +9,7 @@ import { parseCents } from '../domain/money.js';
 import { addMonths, addDays, monthsBetween, monthEnd } from '../domain/dates.js';
 import { openLines } from '../domain/paychecks.js';
 import { payrollK401, k401Worth, k401Split, k401InTransit } from '../domain/balances.js';
+import { k401StubConflict, useStubK401 } from '../domain/k401accounts.js';
 import { bucketColor, notice } from './common.js';
 
 const normTicker = t => { const s = String(t ?? '').trim().toUpperCase().replace(/\s+/g, ''); return /^[A-Z0-9][A-Z0-9.\-]{0,14}$/.test(s) ? s : ''; };
@@ -75,7 +76,7 @@ export function k401For(a, today) {
   const w = { ...all, ...(all.parts[side] || {}), side };
   const held = x => x.holdings.length > 0 || x.cash > 0;
   if (w.enteredByYou || !held(a) || k401Accounts().some(x => held(x) && !accountValue(x, doc.tickerMeta).priced)) return w;
-  if (!a.holdings.length || a.holdings.some(h => Number.isInteger(h.costCents) || !priceOf(h.ticker, doc.tickerMeta).manual)) return null;
+  if (!a.holdings.length || a.holdings.some(h => (side === 'all' && Number.isInteger(h.costCents)) || !priceOf(h.ticker, doc.tickerMeta).manual)) return null;
   // Shares at a price you typed: what your paychecks put in is the cost
   const valueCents = accountValue(a, doc.tickerMeta).cents, gainCents = valueCents - w.putInCents;
   return { ...w, valueCents, sinceCents: 0, gainCents, gainPct: w.putInCents > 0 ? gainCents / w.putInCents : 0, known: true, byShares: true };
@@ -160,7 +161,8 @@ export function investView(m) {
   const check = dividendCheck(m);
   if (check) html += notice({ icon: ICON.coins, text: `<strong>Dividend check for ${esc(fmtMonth(check.month, { year: false }))}.</strong> ${esc(check.funds.map(f => f.ticker).join(', '))} paid this month — log the reinvestments from your Schwab receipts.`, actions: `<button class="btn small primary" data-action="dividend-check" data-month="${check.month}">Log dividends</button>` });
 
-  for (const { a, v, bucket } of liveAccts) html += accountCard(m, a, v, bucket);
+  const conflict = k401Notice();
+  for (const { a, v, bucket } of liveAccts) html += (a === k401Accounts()[0] ? conflict : '') + accountCard(m, a, v, bucket);
   html += `<button class="btn block" data-action="add-account">${ICON.plus}Add account</button>`;
   return { title: 'Invest', html, refresh: true };
 }
@@ -258,6 +260,15 @@ function k401Row(w, h) {
     <span class="row-end"><span class="v${v === '—' ? ' muted' : ''}" style="display:block">${v}</span><span class="s" style="display:block">${esc(s)}</span></span></button>`;
 }
 
+/** Your real pay stub says something else than the contributions you typed for the same paycheck. */
+function k401Notice() {
+  const c = k401StubConflict(doc.config.incomes);
+  if (!c || doc.dismissed.includes(`k401stub:${c.date}`)) return '';
+  const say = x => `${money(x.preTax)} before tax, ${money(x.match)} match and ${money(x.roth)} Roth`;
+  return notice({ icon: ICON.alert, text: `<strong>Your 401(k) contributions don’t match your ${esc(fmtDate(c.date))} pay stub.</strong> You typed ${say(c.edit)}. The pay stub says ${say(c.stub)}. This decides what each account below shows as put in.`,
+    actions: `<button class="btn small primary" data-action="k401-use-stub" data-date="${c.date}">Use the pay stub</button> <button class="btn small" data-action="dismiss-todo" data-id="k401stub:${c.date}">Keep mine</button>` });
+}
+
 function k401Line(w) {
   if (!w.known) return w.putInCents ? `${PUT_IN[w.side]} so far, from your paychecks. Enter what it’s worth to see your gain.` : 'Fills in from your paychecks.';
   if (w.byShares) return 'Your shares at the price you entered';
@@ -269,7 +280,8 @@ function k401Block(w) {
   return `<div class="mt12">${splitBar(w.putInCents, w.gainCents)}
     <div class="meter-legend"><span class="row-flex" style="gap:6px"><span class="dot" style="background:var(--s1)"></span>Put in ${money(w.putInCents)}</span>
       <span class="row-flex" style="gap:6px;font-weight:600"><span class="dot" style="background:var(--s3)"></span>${gainText(w)}</span></div>
-    <div class="small muted mt8">Put in: ${PUT_IN[w.side].replace('Your', 'your')}, from your paychecks.</div>
+    <div class="small muted mt8">Put in: ${w.side === 'pretax' && w.matchCents ? `${money(w.putInCents - w.matchCents)} before tax + ${money(w.matchCents)} match` : PUT_IN[w.side].replace('Your', 'your')}, from your paychecks.</div>
+    ${w.side !== 'all' && w.estimated && !w.byShares ? '<div class="small muted mt8">An estimate: the total is divided by what went into each account. Enter your shares to make it exact.</div>' : ''}
   </div>`;
 }
 
@@ -354,7 +366,7 @@ export function openK401ValueSheet(m) {
       if (r.shareError) return err(r.shareError);
       if (accts.length && f(form, 'fund').trim() && !r.fund) return err('Check the fund’s ticker: letters and numbers only.');
       if (r.shares && !r.fund) return err('Enter the fund’s ticker for those shares.');
-      const entry = { cents: r.cents, ...(w.rothAccountId ? { roth: r.parts.roth } : {}), ...(r.price ? { price: r.price } : {}) };
+      const entry = { cents: r.cents, ...(r.price ? { price: r.price, ...(two ? { roth: r.parts.roth } : {}) } : {}) }; // without shares the split stays an estimate
       if (r.kept) {
         const { roth, price, ...old } = w.snap;
         doc.snapshots = doc.snapshots.map(s => (s === w.snap ? { ...old, ...entry } : s));
@@ -1193,6 +1205,10 @@ function openAccountSheet(m, acctId) {
 
 export const investActions = {
   'k401-value': (el, m) => openK401ValueSheet(m),
+  'k401-use-stub': el => {
+    doc.config.incomes = useStubK401(doc.config.incomes, el.dataset.date);
+    save(); toast('Using the pay stub’s 401(k) amounts'); rerender();
+  },
   'cost-basis': (el, m) => openCostSheet(m, el.dataset.acct),
   'edit-invest-goal': () => openGoalSheet(),
   'log-buy': (el, m) => openBuySheet(m, el.dataset.acct, el.dataset.contrib || null),
