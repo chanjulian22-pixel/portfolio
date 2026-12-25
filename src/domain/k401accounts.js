@@ -1,9 +1,38 @@
 // The 401(k) as two accounts: traditional (before-tax money and the match) and Roth. It stays one bucket
 // in the plan, since the annual limit and the forecast cover both sides together.
 import { k401Worth } from './balances.js';
-import { paysRoth } from './k401.js';
+import { paysRoth, cleanK401, k401On, k401Amounts, clearK401 } from './k401.js';
+import { stubTotals } from './paystub.js';
 
 const ROTH_ID = '401k-roth';
+const same = (a, b) => a.preTax === b.preTax && a.roth === b.roth && a.match === b.match;
+
+/**
+ * A 401(k) edit that covers a real pay stub's own paycheck but says something else, or null. The stub is
+ * what was really taken out, so the edit is usually a mix-up (e.g. today's value typed as a contribution).
+ */
+export function k401StubConflict(incomes) {
+  for (const income of incomes) {
+    const stub = stubTotals(income.stub), edit = stub && k401On(income, income.stub.date);
+    if (!edit || !(stub.k401.preTax > 0 || stub.k401.roth > 0)) continue;
+    const { preTax, roth, match } = stub.k401, mine = k401Amounts(edit, stub.gross);
+    if (!same(mine, { preTax, roth, match })) return { date: income.stub.date, stub: { preTax, roth, match }, edit: mine };
+  }
+  return null;
+}
+
+/** Drop that edit, and any other with the same amounts (the same mix-up on a later paycheck). Returns new incomes. */
+export function useStubK401(incomes, date) {
+  const income = incomes.find(i => i.stub?.date === date), wrong = income && k401On(income, date);
+  if (!wrong) return incomes;
+  return clearK401(incomes, date).map(i => {
+    const list = cleanK401(i.k401), keep = list.filter(e => !(e.unit === wrong.unit && same(e, wrong)));
+    if (keep.length === list.length) return i;
+    const { k401, ...rest } = i;
+    return keep.length ? { ...rest, k401: keep } : rest;
+  });
+}
+
 const share = (n, f) => Math.round(n * f * 1e6) / 1e6;
 
 /**

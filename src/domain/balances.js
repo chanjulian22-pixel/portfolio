@@ -111,7 +111,7 @@ export function bucketBalances({ config, snapshots = [], contributions = [], tra
 }
 
 /** Payroll 401(k) money by side. The match is before-tax money, so it's on the traditional side. */
-const sides = k => ({ pretax: k.deferral - k.roth + k.match, roth: k.roth });
+const sides = k => ({ pretax: k.deferral - k.roth + k.match, roth: k.roth, match: k.match });
 const both = p => p.pretax + p.roth;
 
 /**
@@ -121,9 +121,12 @@ const both = p => p.pretax + p.roth;
  *   known       there's a value to compare with, so the difference is a real gain or loss
  *   entries     each value you entered, newest first, against what had gone in by then
  *   parts       the same numbers for each side: `pretax` (traditional: before-tax money and the match)
- *               and `roth`. They add up to the whole. `baseCents` is the side's share of the last value
- * A value can say how much of it is Roth (`snap.roth`). One that doesn't is split by what had gone into
- * each side, which is exact while both are in the same fund.
+ *               and `roth`. They add up to the whole. `baseCents` is the side's share of the last value,
+ *               `matchCents` the match inside what went in
+ *   estimated   the sides' values are a split of the total by what went in, not by your shares
+ * A value entered with shares (it has a `price`) knows how much of it is Roth (`snap.roth`). Any other is
+ * divided by what each side was worth before plus what has gone in since, so it follows a corrected
+ * contribution; that's exact while both sides are in the same fund.
  * Returns null without a 401(k) bucket.
  */
 export function k401Worth({ config, snapshots = [], asOf }) {
@@ -139,8 +142,12 @@ export function k401Worth({ config, snapshots = [], asOf }) {
   const before = opening ? { pretax: opening.cents - rothIn(opening), roth: rothIn(opening) } : { pretax: 0, roth: 0 };
   const putBy = to => { const p = paidIn(to); return { pretax: before.pretax + p.pretax, roth: before.roth + p.roth }; };
   const split = s => {
-    const put = putBy(covers(s));
-    const roth = Number.isInteger(s.roth) ? rothIn(s) : both(put) > 0 ? Math.round(s.cents * put.roth / both(put)) : 0;
+    let roth = s === opening || s.price > 0 ? rothIn(s) : null;
+    if (roth == null) {
+      const prev = mine[mine.indexOf(s) - 1], was = prev && split(prev), more = prev && between(covers(prev), covers(s));
+      const by = prev ? { pretax: was.pretax + more.pretax, roth: was.roth + more.roth } : putBy(covers(s));
+      roth = both(by) > 0 ? Math.round(s.cents * by.roth / both(by)) : 0;
+    }
     return { pretax: s.cents - roth, roth };
   };
   const snap = mine[mine.length - 1] || null;
@@ -151,7 +158,8 @@ export function k401Worth({ config, snapshots = [], asOf }) {
   const side = k => ({ valueCents: base[k] + since[k], baseCents: base[k], sinceCents: since[k], ...versus(base[k] + since[k], put[k]) });
   return {
     bucketId: bucket.id, accountId: bucket.account || null, rothAccountId: bucket.rothAccount || null,
-    parts: { pretax: side('pretax'), roth: side('roth') }, valueCents, baseCents: both(base), sinceCents, ...versus(valueCents, putInCents),
+    parts: { pretax: { ...side('pretax'), matchCents: paidIn(asOf).match || 0 }, roth: { ...side('roth'), matchCents: 0 } },
+    estimated: !!snap && !(snap.price > 0), valueCents, baseCents: both(base), sinceCents, ...versus(valueCents, putInCents),
     known: !!snap && snap !== opening,
     enteredByYou: !!snap?.through, // so it wins over holdings in the account
     snap,
